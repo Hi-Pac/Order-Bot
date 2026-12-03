@@ -1,0 +1,519 @@
+import { logger } from '../lib/logger';
+import { parseOrderWithAiFallback } from '../parsers/ai-fallback';
+import {
+  isOrderPart1,
+  isOrderPart2,
+  parseOrder,
+  parsePart1,
+  parsePart2,
+  parseQuickOrderCommand,
+} from '../parsers/order-parser';
+import { db } from '../repositories/db';
+import { BotOrder, BotSettings } from '../types/models';
+
+export type ReplyFn = (text: string) => Promise<void>;
+
+export interface OrderMessageContext {
+  body: string;
+  sender: string;
+  contactName: string;
+  groupId: string;
+  groupName: string;
+  msgId: string;
+  messageTsIso: string;
+  messageDate: string;
+  messageTime: string;
+  quotedStanzaId: string;
+  quotedText: string;
+  isHistory: boolean;
+  enableOrdersReplies: boolean;
+  settings: BotSettings;
+  reply: ReplyFn;
+}
+
+function formatOrderConfirmationCard(order: BotOrder): string {
+  const phoneStr = order.phone ? `(${order.phone})` : '';
+  const amountStr =
+    order.collection_amount && Number(order.collection_amount) > 0
+      ? `${Number(order.collection_amount).toLocaleString('ar-EG')} ج.م`
+      : 'مطلوب التواصل مع الفرع لمعرفة التحصيل';
+  const reviewTag = order.needs_review ? '\n⚠️ *ملحوظة:* تم تحليلها بالذكاء الاصطناعي وتحتاج مراجعة سريعة' : '';
+
+  return (
+    `✅ *تم اعتماد الطلبية بنجاح*\n` +
+    `━━━━━━━━━━━━━━━━━\n` +
+    `📌 *كود الطلب:* \`${order.id}\`\n` +
+    `👤 *العميل:* ${order.customer_name || 'عميل'} ${phoneStr}\n` +
+    `💰 *المطلوب تحصيله:* ${amountStr}${reviewTag}`
+  );
+}
+
+export function isOrdersBotNotice(body: string): boolean {
+  return (
+    body.startsWith('✅ *تم اعتماد الطلبية') ||
+    body.startsWith('✏️ *تم تحديث') ||
+    body.startsWith('🚫 *تم إلغاء') ||
+    body.startsWith('💡 *تم رصد أصناف') ||
+    body.includes('كود الطلب:')
+  );
+}
+
+export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise<void> {
+  if (ctx.settings.enable_orders_processing === false) return;
+  if (isOrdersBotNotice(ctx.body)) return;
+
+  if (ctx.isHistory && ctx.msgId) {
+    const existing = await db.findOrderByMessageId(ctx.msgId);
+    if (existing?.is_complete) return;
+  }
+
+  // 1. Quick Edit Commands (now with Arabic-Indic digit normalization!)
+  const quickCmd = parseQuickOrderCommand(ctx.body);
+  if (quickCmd) {
+    let targetOrder: BotOrder | null = null;
+    if (ctx.quotedText) {
+      const mId = ctx.quotedText.match(/ORD-[A-Za-z0-9-]+/);
+      if (mId) {
+        const all = await db.getOrders();
+        targetOrder = all.find((o) => o.id === mId[0]) || null;
+      }
+    }
+    if (!targetOrder) {
+      targetOrder = await db.findRecentOrderBySender(ctx.sender, 60);
+    }
+
+    if (targetOrder) {
+      if (quickCmd.type === 'amount') {
+        await db.updateOrder(targetOrder.id, {
+          collection_amount: quickCmd.value,
+          is_edited: true,
+          edited_at: new Date().toISOString(),
+        });
+        if (ctx.enableOrdersReplies) {
+          await ctx.reply(
+            `✏️ *تم تحديث مبلغ التحصيل بنجاح*\n━━━━━━━━━━━━━━━━━\n📌 *كود الطلب:* ${targetOrder.id}\n👤 *العميل:* ${targetOrder.customer_name}\n💰 *التحصيل الجديد:* ${quickCmd.value.toLocaleString('ar-EG')} ج.م`
+          );
+        }
+        return;
+      }
+      if (quickCmd.type === 'phone') {
+        await db.updateOrder(targetOrder.id, {
+          phone: quickCmd.value,
+          is_edited: true,
+          edited_at: new Date().toISOString(),
+        });
+        if (ctx.enableOrdersReplies) {
+          await ctx.reply(
+            `✏️ *تم تحديث رقم الهاتف بنجاح*\n━━━━━━━━━━━━━━━━━\n📌 *كود الطلب:* ${targetOrder.id}\n👤 *العميل:* ${targetOrder.customer_name}\n📞 *الهاتف الجديد:* ${quickCmd.value}`
+          );
+        }
+        return;
+      }
+      if (quickCmd.type === 'cancel') {
+        await db.updateOrder(targetOrder.id, {
+          status: 'ملغي',
+          is_edited: true,
+          edited_at: new Date().toISOString(),
+        });
+        if (ctx.enableOrdersReplies) {
+          await ctx.reply(
+            `🚫 *تم إلغاء الطلبية*\n━━━━━━━━━━━━━━━━━\n📌 *كود الطلب:* ${targetOrder.id}\n👤 *العميل:* ${targetOrder.customer_name}\n⚠️ *الحالة:* ملغي بناءً على طلب الموظف`
+          );
+        }
+        return;
+      }
+    }
+  }
+
+  // 2. Deterministic Regex Parsing (Fast Path)
+  const isPart1 = isOrderPart1(ctx.body);
+  const isPart2 = isOrderPart2(ctx.body);
+
+  // Case A: Full Order in single message
+  if (isPart1 && isPart2) {
+    const prevPending = await db.getLatestPendingOrderBySender(ctx.sender);
+    if (prevPending) await db.deletePendingOrder(prevPending.part1_msg_id);
+
+    const parsed = parseOrder(ctx.body, ctx.body);
+    const saved = await db.saveOrder({
+      sender: ctx.sender,
+      sender_name: ctx.contactName,
+      group_id: ctx.groupId,
+      group_name: ctx.groupName,
+      message_ts: ctx.messageTsIso,
+      message_date: ctx.messageDate,
+      message_time: ctx.messageTime,
+      customer_name: parsed.customerName,
+      shop_name: parsed.shopName,
+      phone: parsed.phone,
+      address: parsed.address,
+      order_date: parsed.orderDate,
+      items: parsed.items,
+      weight: parsed.weight,
+      texture: parsed.texture,
+      gifts: parsed.gifts,
+      shipping_notes: parsed.shippingNotes,
+      notes: parsed.notes,
+      collection_amount: parsed.collectionAmount,
+      raw_part1: parsed.rawPart1,
+      raw_part2: parsed.rawPart2,
+      part1_msg_id: ctx.msgId || null,
+      part2_msg_id: ctx.msgId || null,
+      status: 'قيد التشغيل',
+      is_complete: true,
+    });
+
+    logger.info({ id: saved.id, customer: saved.customer_name }, 'Saved full order');
+    if (ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(saved));
+    return;
+  }
+
+  // Case B: Part 2 received (Collection & Phone)
+  if (isPart2) {
+    // 1. Exact Quote Match against DB pending orders
+    let matchedPending = ctx.quotedStanzaId ? await db.getPendingOrderById(ctx.quotedStanzaId) : null;
+    if (matchedPending) {
+      await db.deletePendingOrder(matchedPending.part1_msg_id);
+      const rawP1 = String(matchedPending.parsed_data?.rawPart1 || '');
+      const full = parseOrder(rawP1, ctx.body);
+      const saved = await db.saveOrder({
+        sender: ctx.sender,
+        sender_name: ctx.contactName,
+        group_id: ctx.groupId,
+        group_name: ctx.groupName,
+        message_ts: matchedPending.message_ts || ctx.messageTsIso,
+        message_date: matchedPending.message_date || ctx.messageDate,
+        message_time: matchedPending.message_time || ctx.messageTime,
+        customer_name: full.customerName,
+        shop_name: full.shopName,
+        phone: full.phone,
+        address: full.address,
+        order_date: full.orderDate,
+        items: full.items,
+        weight: full.weight,
+        texture: full.texture,
+        gifts: full.gifts,
+        shipping_notes: full.shippingNotes,
+        notes: full.notes,
+        collection_amount: full.collectionAmount,
+        raw_part1: full.rawPart1,
+        raw_part2: full.rawPart2,
+        part1_msg_id: matchedPending.part1_msg_id,
+        part2_msg_id: ctx.msgId || null,
+        status: 'قيد التشغيل',
+        is_complete: true,
+      });
+      if (ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(saved));
+      return;
+    }
+
+    // 2. Exact Quote Match against already-saved order
+    if (ctx.quotedStanzaId) {
+      const quotedOrder = await db.findOrderByMessageId(ctx.quotedStanzaId);
+      if (quotedOrder) {
+        const p2 = parsePart2(ctx.body);
+        const updated = await db.updateOrder(quotedOrder.id, {
+          collection_amount: p2.collectionAmount || quotedOrder.collection_amount,
+          phone: p2.phone || quotedOrder.phone,
+          raw_part2: ctx.body,
+          part2_msg_id: ctx.msgId || null,
+          is_complete: true,
+        });
+        if (updated && ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(updated));
+        return;
+      }
+    }
+
+    // 3. Quoted text itself is Part 1
+    if (ctx.quotedText && isOrderPart1(ctx.quotedText)) {
+      const full = parseOrder(ctx.quotedText, ctx.body);
+      const saved = await db.saveOrder({
+        sender: ctx.sender,
+        sender_name: ctx.contactName,
+        group_id: ctx.groupId,
+        group_name: ctx.groupName,
+        message_ts: ctx.messageTsIso,
+        message_date: ctx.messageDate,
+        message_time: ctx.messageTime,
+        customer_name: full.customerName,
+        shop_name: full.shopName,
+        phone: full.phone,
+        address: full.address,
+        order_date: full.orderDate,
+        items: full.items,
+        weight: full.weight,
+        texture: full.texture,
+        gifts: full.gifts,
+        shipping_notes: full.shippingNotes,
+        notes: full.notes,
+        collection_amount: full.collectionAmount,
+        raw_part1: full.rawPart1,
+        raw_part2: full.rawPart2,
+        part1_msg_id: ctx.quotedStanzaId || null,
+        part2_msg_id: ctx.msgId || null,
+        status: 'قيد التشغيل',
+        is_complete: true,
+      });
+      if (ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(saved));
+      return;
+    }
+
+    // 4. Fallback to latest pending order in DB from same sender within 10 minutes
+    const senderPending = await db.getLatestPendingOrderBySender(ctx.sender);
+    if (senderPending) {
+      const gapMs = Math.abs(new Date(ctx.messageTsIso).getTime() - new Date(senderPending.message_ts).getTime());
+      if (gapMs <= 10 * 60 * 1000) {
+        await db.deletePendingOrder(senderPending.part1_msg_id);
+        const full = parseOrder(String(senderPending.parsed_data?.rawPart1 || ''), ctx.body);
+        const saved = await db.saveOrder({
+          sender: ctx.sender,
+          sender_name: ctx.contactName,
+          group_id: ctx.groupId,
+          group_name: ctx.groupName,
+          message_ts: senderPending.message_ts || ctx.messageTsIso,
+          message_date: senderPending.message_date || ctx.messageDate,
+          message_time: senderPending.message_time || ctx.messageTime,
+          customer_name: full.customerName,
+          shop_name: full.shopName,
+          phone: full.phone,
+          address: full.address,
+          order_date: full.orderDate,
+          items: full.items,
+          weight: full.weight,
+          texture: full.texture,
+          gifts: full.gifts,
+          shipping_notes: full.shippingNotes,
+          notes: full.notes,
+          collection_amount: full.collectionAmount,
+          raw_part1: full.rawPart1,
+          raw_part2: full.rawPart2,
+          part1_msg_id: senderPending.part1_msg_id,
+          part2_msg_id: ctx.msgId || null,
+          status: 'قيد التشغيل',
+          is_complete: true,
+        });
+        if (ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(saved));
+        return;
+      }
+    }
+
+    // 5. Fallback to incomplete saved order from same sender within 45 min
+    const incompleteOrder = await db.findPendingIncompleteOrderBySender(ctx.sender, ctx.messageTsIso);
+    if (incompleteOrder) {
+      const p2 = parsePart2(ctx.body);
+      const updated = await db.updateOrder(incompleteOrder.id, {
+        collection_amount: p2.collectionAmount || incompleteOrder.collection_amount,
+        phone: p2.phone || incompleteOrder.phone,
+        raw_part2: ctx.body,
+        part2_msg_id: ctx.msgId || null,
+        is_complete: true,
+      });
+      if (updated && ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(updated));
+      return;
+    }
+    return;
+  }
+
+  // Case C: Part 1 received -> Persist in Supabase bot_pending_orders (survives restarts!)
+  if (isPart1) {
+    const p1 = parsePart1(ctx.body);
+    const expiresAt = new Date(
+      (ctx.isHistory ? new Date(ctx.messageTsIso).getTime() : Date.now()) + 3 * 60 * 1000
+    ).toISOString();
+
+    await db.upsertPendingOrder({
+      part1_msg_id: ctx.msgId || `p1-${Date.now()}`,
+      sender: ctx.sender,
+      sender_name: ctx.contactName,
+      group_id: ctx.groupId,
+      group_name: ctx.groupName,
+      message_ts: ctx.messageTsIso,
+      message_date: ctx.messageDate,
+      message_time: ctx.messageTime,
+      parsed_data: p1 as unknown as Record<string, unknown>,
+      is_history: ctx.isHistory,
+      expires_at: expiresAt,
+    });
+    logger.info({ msgId: ctx.msgId, customer: p1.customerName }, 'Persisted Part 1 pending order in Supabase');
+    return;
+  }
+
+  // Case D: Hybrid AI Fallback (Gemini Flash) when Regex fails on non-standard order phrasing
+  if (!ctx.isHistory && ctx.settings.enable_ai_order_fallback !== false) {
+    const aiResult = await parseOrderWithAiFallback(ctx.body);
+    if (aiResult) {
+      const o = aiResult.order;
+      const saved = await db.saveOrder({
+        sender: ctx.sender,
+        sender_name: ctx.contactName,
+        group_id: ctx.groupId,
+        group_name: ctx.groupName,
+        message_ts: ctx.messageTsIso,
+        message_date: ctx.messageDate,
+        message_time: ctx.messageTime,
+        customer_name: o.customerName,
+        shop_name: o.shopName,
+        phone: o.phone,
+        address: o.address,
+        order_date: o.orderDate,
+        items: o.items,
+        weight: o.weight,
+        texture: o.texture,
+        gifts: o.gifts,
+        shipping_notes: o.shippingNotes,
+        notes: o.notes,
+        collection_amount: o.collectionAmount,
+        raw_part1: o.rawPart1,
+        raw_part2: '',
+        part1_msg_id: ctx.msgId || null,
+        part2_msg_id: o.isComplete ? ctx.msgId || null : null,
+        status: 'قيد التشغيل',
+        is_complete: o.isComplete,
+        ai_parsed: true,
+        ai_confidence: aiResult.confidence,
+        needs_review: aiResult.needsReview,
+      });
+      logger.info(
+        { id: saved.id, confidence: aiResult.confidence, needsReview: aiResult.needsReview },
+        'Order extracted via Gemini Flash AI Fallback'
+      );
+      if (ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(saved));
+    }
+  }
+}
+
+export async function flushExpiredPendingOrders(
+  sendMessage: (jid: string, text: string) => Promise<void>,
+  settings: BotSettings,
+  isWithinWorkingHours: boolean
+): Promise<void> {
+  const expired = await db.getExpiredPendingOrders();
+  for (const entry of expired) {
+    try {
+      await db.deletePendingOrder(entry.part1_msg_id);
+      const p1 = entry.parsed_data || {};
+      const saved = await db.saveOrder({
+        sender: entry.sender,
+        sender_name: entry.sender_name,
+        group_id: entry.group_id,
+        group_name: entry.group_name,
+        message_ts: entry.message_ts,
+        message_date: entry.message_date,
+        message_time: entry.message_time,
+        customer_name: p1.fullCustomerName || p1.customerName || p1.shopName || '',
+        shop_name: p1.shopName || '',
+        address: p1.address || '',
+        order_date: p1.orderDate || '',
+        items: p1.items || [],
+        weight: p1.weight || '',
+        texture: p1.texture || '',
+        gifts: p1.gifts || [],
+        shipping_notes: p1.shippingNotes || [],
+        notes: p1.notes || [],
+        raw_part1: p1.rawPart1 || '',
+        part1_msg_id: entry.part1_msg_id,
+        status: 'قيد التشغيل',
+        is_complete: false,
+      });
+
+      const canReply =
+        !entry.is_history &&
+        settings.enable_bot_replies !== false &&
+        settings.enable_orders_bot_replies !== false &&
+        isWithinWorkingHours;
+
+      if (canReply) {
+        await sendMessage(
+          entry.group_id,
+          `💡 *تم رصد أصناف طلبية (${saved.customer_name || 'العميل'})* ⏳\n` +
+            `📌 *كود مؤقت:* ${saved.id}\n` +
+            `برجاء إرسال *مبلغ التحصيل* و*رقم هاتف العميل* لاعتماد الطلبية بالكامل وإرسالها للتجهيز.`
+        );
+      }
+    } catch (err) {
+      logger.error({ err, part1MsgId: entry.part1_msg_id }, 'Failed flushing expired pending order');
+    }
+  }
+}
+
+export async function handleOrderEdit(params: {
+  groupId: string;
+  targetId: string;
+  newBody: string;
+  sender: string;
+  isCatchup: boolean;
+  canReply: boolean;
+  sendMessage: (jid: string, text: string) => Promise<void>;
+}): Promise<void> {
+  const { groupId, targetId, newBody, sender, isCatchup, canReply, sendMessage } = params;
+
+  // Update pending DB order if Part 1 is still waiting for Part 2
+  const pending = await db.getPendingOrderById(targetId);
+  if (pending && isOrderPart1(newBody)) {
+    const p1 = parsePart1(newBody);
+    await db.upsertPendingOrder({
+      ...pending,
+      parsed_data: p1 as unknown as Record<string, unknown>,
+    });
+    return;
+  }
+
+  let existing = await db.findOrderByMessageId(targetId);
+  if (!existing && !isCatchup) {
+    existing = await db.findRecentOrderBySender(sender, 60);
+  }
+  if (!existing) return;
+
+  let updatedPart1 = existing.raw_part1;
+  let updatedPart2 = existing.raw_part2;
+  if (existing.part1_msg_id === targetId || (!existing.part1_msg_id && isOrderPart1(newBody))) {
+    updatedPart1 = newBody;
+  } else if (existing.part2_msg_id === targetId || (!existing.part2_msg_id && isOrderPart2(newBody))) {
+    updatedPart2 = newBody;
+  } else if (isOrderPart1(newBody)) {
+    updatedPart1 = newBody;
+  } else if (isOrderPart2(newBody)) {
+    updatedPart2 = newBody;
+  }
+
+  const reParsed = parseOrder(updatedPart1, updatedPart2);
+  const editTime = new Date().toLocaleTimeString('ar-EG', {
+    timeZone: 'Africa/Cairo',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+  const history = [...(existing.edit_history || []), { time: editTime, new: newBody }];
+
+  const updated = await db.updateOrder(existing.id, {
+    customer_name: reParsed.customerName,
+    shop_name: reParsed.shopName,
+    phone: reParsed.phone || existing.phone,
+    address: reParsed.address || existing.address,
+    order_date: reParsed.orderDate || existing.order_date,
+    items: reParsed.items.length ? reParsed.items : existing.items,
+    weight: reParsed.weight || existing.weight,
+    texture: reParsed.texture || existing.texture,
+    gifts: reParsed.gifts,
+    shipping_notes: reParsed.shippingNotes,
+    notes: reParsed.notes,
+    collection_amount: reParsed.collectionAmount || existing.collection_amount,
+    raw_part1: updatedPart1,
+    raw_part2: updatedPart2,
+    is_edited: true,
+    edited_at: editTime,
+    edit_history: history,
+  });
+
+  if (updated && canReply) {
+    const amountStr =
+      updated.collection_amount > 0
+        ? `${Number(updated.collection_amount).toLocaleString('ar-EG')} ج.م`
+        : 'مطلوب التواصل مع الفرع';
+    const phoneStr = updated.phone ? `(${updated.phone})` : '';
+    await sendMessage(
+      groupId,
+      `✏️ *تم تحديث بيانات الطلبية (تعديل)*\n━━━━━━━━━━━━━━━━━\n📌 *كود الطلب:* \`${updated.id}\`\n👤 *العميل:* ${updated.customer_name || 'عميل'} ${phoneStr}\n💰 *المطلوب تحصيله:* ${amountStr}`
+    );
+  }
+}

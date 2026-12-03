@@ -1,0 +1,448 @@
+import express, { NextFunction, Request, Response } from 'express';
+import xlsx from 'xlsx';
+import { isBotSupabaseConfigured, isErpConfigured, isGeminiConfigured, isTelegramConfigured } from '../config/env';
+import { loadErpCache, syncFromERP } from '../lib/erp-client';
+import { sendTelegramAlert } from '../lib/notifier';
+import { backgroundQueue } from '../lib/queue';
+import { getBotSupabase, getSettings, saveSettings } from '../lib/supabase';
+import { formatCairoDate, formatCairoTime } from '../parsers/normalize';
+import { parseExportedChat, parseLegacyTransfer, parseUnifiedTransfer } from '../parsers/transfer-parser';
+import { db } from '../repositories/db';
+import { runCrossAudit, syncOrderStatusesFromAudit } from '../services/audit-engine';
+import { getMonthlyReconciliation, snapshotMonthlyOpeningFromERP } from '../services/reconciliation';
+import { applyReceiptAuditAmount, runVisionAuditPipeline } from '../services/vision-audit';
+import { whatsappManager } from '../whatsapp/manager';
+
+export const apiRouter = express.Router();
+
+/**
+ * Verifies the user's Supabase Auth JWT on every protected API endpoint.
+ */
+async function requireSupabaseAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  if (!isBotSupabaseConfigured()) {
+    res.status(503).json({ error: 'Bot Supabase project is not configured in .env yet' });
+    return;
+  }
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token) {
+    res.status(401).json({ error: 'غير مصرح — يرجى تسجيل الدخول أولاً' });
+    return;
+  }
+  try {
+    const { data, error } = await getBotSupabase().auth.getUser(token);
+    if (error || !data?.user) {
+      res.status(401).json({ error: 'جلسة الدخول غير صالحة أو منتهية' });
+      return;
+    }
+    next();
+  } catch {
+    res.status(401).json({ error: 'فشل التحقق من جلسة الدخول' });
+  }
+}
+
+apiRouter.use(requireSupabaseAuth);
+
+// ---------------- STATUS & BOT CONTROL ----------------
+apiRouter.get('/status', async (_req, res) => {
+  try {
+    const settings = await getSettings();
+    res.json({
+      status: whatsappManager.status,
+      qrDataUrl: whatsappManager.qrDataUrl,
+      userProfile: whatsappManager.userProfile,
+      lastError: whatsappManager.lastError,
+      queue: backgroundQueue.getStats(),
+      integrations: {
+        supabase: isBotSupabaseConfigured(),
+        erp: isErpConfigured(),
+        gemini: isGeminiConfigured(),
+        telegram: isTelegramConfigured(),
+      },
+      ordersGroupName: settings.orders_group_name,
+      ordersGroupId: settings.orders_group_id,
+      transfersGroupName: settings.transfers_group_name,
+      transfersGroupId: settings.transfers_group_id,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/pair-code', async (req, res) => {
+  try {
+    const phoneNumber = String(req.body?.phoneNumber || '').trim();
+    if (!phoneNumber) {
+      res.status(400).json({ error: 'برجاء إدخال رقم الهاتف' });
+      return;
+    }
+    const code = await whatsappManager.requestPairingCode(phoneNumber);
+    res.json({ success: true, code });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.get('/groups', async (_req, res) => {
+  try {
+    const groups = await whatsappManager.refreshChats();
+    res.json(groups);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.get('/settings', async (_req, res) => {
+  try {
+    const [settings, groups] = await Promise.all([getSettings(true), db.getGroups()]);
+    res.json({
+      settings,
+      botStatus: whatsappManager.status,
+      userProfile: whatsappManager.userProfile,
+      groups,
+      integrations: {
+        erp: isErpConfigured(),
+        gemini: isGeminiConfigured(),
+        telegram: isTelegramConfigured(),
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/settings', async (req, res) => {
+  try {
+    const updated = await saveSettings(req.body || {});
+    res.json({ success: true, message: 'تم حفظ الإعدادات بنجاح', settings: updated });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/bot/restart', async (_req, res) => {
+  res.json(await whatsappManager.restart());
+});
+
+apiRouter.post('/bot/logout', async (_req, res) => {
+  res.json(await whatsappManager.logout());
+});
+
+apiRouter.post('/bot/test-message', async (req, res) => {
+  try {
+    const { targetJid, text } = req.body || {};
+    res.json(await whatsappManager.sendTestMessage(String(targetJid || ''), String(text || '')));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/bot/test-telegram', async (_req, res) => {
+  const result = await sendTelegramAlert('✅ <b>اختبار تنبيهات Telegram</b>\nتم ربط بوت متابعة الطلبيات والتحويلات V2 بنجاح!');
+  if (!result.sent) {
+    res.status(400).json({ success: false, error: result.reason || 'تعذر الإرسال' });
+    return;
+  }
+  res.json({ success: true, message: 'تم إرسال رسالة الاختبار إلى Telegram بنجاح' });
+});
+
+apiRouter.post('/sync-history', async (req, res) => {
+  try {
+    const result = await whatsappManager.triggerSilentCatchupSync(String(req.body?.startDate || ''));
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ---------------- CHAT BULK IMPORT ----------------
+apiRouter.post('/transfers/import-chat', async (req, res) => {
+  try {
+    const text = String(req.body?.text || '');
+    if (!text.trim()) {
+      res.status(400).json({ error: 'لم يتم إرسال أي نص للتفريغ' });
+      return;
+    }
+
+    const messages = parseExportedChat(text);
+    const saved: Array<{ id: string; type: string; amount: number; name: string }> = [];
+    let skippedCount = 0;
+
+    const now = new Date();
+    const defaultDate = formatCairoDate(now);
+    const defaultTime = formatCairoTime(now);
+
+    for (const msg of messages) {
+      if (!msg.body || msg.body.trim().length < 5) continue;
+      let parsed = parseUnifiedTransfer(msg.body);
+      if (!parsed.isValid) {
+        const leg = parseLegacyTransfer(msg.body);
+        if (leg.customerName && leg.amount > 0) {
+          parsed = {
+            ...parsed,
+            isValid: true,
+            isOutflow: false,
+            movementType: 'وارد',
+            customerName: leg.customerName,
+            sender: leg.customerName,
+            amount: leg.amount,
+            method: leg.method,
+            recipient: leg.recipient,
+            channel: leg.channel,
+            accountType: leg.accountType,
+            purpose: leg.purpose,
+            statement: leg.purpose,
+          };
+        }
+      }
+
+      if (parsed.isValid && parsed.amount > 0) {
+        const finalDate = msg.dateStr || defaultDate;
+        const finalTime = msg.timeStr || defaultTime;
+        if (parsed.isOutflow) {
+          const rec = await db.saveOutflow({
+            message_ts: now.toISOString(),
+            date: finalDate,
+            time: finalTime,
+            type: `صادر (${parsed.method})`,
+            beneficiary: parsed.beneficiary,
+            amount: parsed.amount,
+            method: parsed.method,
+            method_key: parsed.methodKey,
+            channel: parsed.channel || parsed.method,
+            sender: msg.sender || 'استيراد شات',
+            notes: parsed.statement || msg.body,
+          });
+          saved.push({ id: rec.id, type: 'منصرف', amount: rec.amount, name: rec.beneficiary });
+        } else {
+          const rec = await db.saveTransfer({
+            message_ts: now.toISOString(),
+            message_date: finalDate,
+            message_time: finalTime,
+            sender: msg.sender || 'استيراد شات',
+            sender_name: msg.sender || 'استيراد شات',
+            group_name: 'تحويلات وسط الدلتا',
+            customer_name: parsed.customerName,
+            amount: parsed.amount,
+            method: parsed.method,
+            method_key: parsed.methodKey,
+            recipient: parsed.recipient,
+            channel: parsed.channel,
+            account_type: parsed.accountType,
+            purpose: parsed.purpose,
+            raw_text: msg.body,
+            status: 'معتمد',
+          });
+          saved.push({ id: rec.id, type: 'تحويل وارد', amount: rec.amount, name: rec.customer_name });
+        }
+      } else {
+        skippedCount++;
+      }
+    }
+
+    res.json({
+      success: true,
+      count: saved.length,
+      skippedCount,
+      saved,
+      message: `تم تفريغ وحفظ ${saved.length} حركة مالية بنجاح!`,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ---------------- EXCEL EXPORTS ----------------
+apiRouter.post('/export-excel', async (req, res) => {
+  try {
+    let orders = await db.getOrders();
+    const ids = Array.isArray(req.body?.ids) ? (req.body.ids as string[]) : [];
+    if (ids.length > 0) {
+      const idSet = new Set(ids);
+      orders = orders.filter((o) => idSet.has(o.id));
+    }
+
+    const rows = orders.map((o) => ({
+      'رقم الطلب': o.id,
+      'تاريخ الرسالة': o.message_date || '-',
+      'وقت الرسالة': o.message_time || '-',
+      'تم التعديل': o.is_edited ? `نعم (${o.edited_at || ''})` : 'لا',
+      'تاريخ التنفيذ': o.order_date || '-',
+      'اسم العميل / المحل': o.customer_name || '-',
+      'رقم الهاتف': o.phone || '-',
+      العنوان: o.address || '-',
+      'تعليمات الشحن': (o.shipping_notes || []).join(' | ') || '-',
+      'الأصناف والمواصفات': (o.items || []).map((i) => i.raw || `${i.quantity} ${i.description}`).join(' | '),
+      الوزن: o.weight || '-',
+      'نوع الحصوة': o.texture || '-',
+      'الهدايا والكتالوجات': (o.gifts || []).join(' | ') || '-',
+      'مبلغ التحصيل (ج.م)': o.collection_amount || 0,
+      'حالة الطلب': o.status,
+      'ملاحظات إضافية': (o.notes || []).join(' | ') || '-',
+      'مرسل الرسالة': o.sender_name || o.sender,
+    }));
+
+    const ws = xlsx.utils.json_to_sheet(rows);
+    const wb = xlsx.utils.book_new();
+    xlsx.utils.book_append_sheet(wb, ws, 'طلبات التوريد');
+    const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    res.setHeader('Content-Disposition', 'attachment; filename="orders-report.xlsx"');
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.send(buffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/export-transfers-excel', async (req, res) => {
+  try {
+    let transfers = await db.getTransfers();
+    const ids = Array.isArray(req.body?.ids) ? (req.body.ids as string[]) : [];
+    if (ids.length > 0) {
+      const idSet = new Set(ids);
+      transfers = transfers.filter((t) => idSet.has(t.id));
+    }
+
+    const rows = transfers.map((t) => ({
+      'رقم التحويل': t.id,
+      'تاريخ الرسالة': t.message_date || '-',
+      'وقت الرسالة': t.message_time || '-',
+      'تم التعديل': t.is_edited ? `نعم (${t.edited_at || ''})` : 'لا',
+      'اسم العميل / المحوّل': t.customer_name || '-',
+      'مبلغ التحويل (ج.م)': t.amount || 0,
+      'طريقة التحويل': t.method || '-',
+      'الحساب المستلم': t.recipient || '-',
+      'الغرض / البيان': t.purpose || '-',
+      الحالة: t.status || 'معتمد',
+      'إيصال مرفق': t.has_media ? 'نعم' : 'لا',
+      'مرسل التحويل': t.sender_name || t.sender,
+    }));
+
+    const ws = xlsx.utils.json_to_sheet(rows);
+    const wb = xlsx.utils.book_new();
+    xlsx.utils.book_append_sheet(wb, ws, 'التحويلات المالية');
+    const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    res.setHeader('Content-Disposition', 'attachment; filename="transfers-report.xlsx"');
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.send(buffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ---------------- ERP SYNC, RECONCILIATION & CROSS-AUDIT ----------------
+apiRouter.post('/erp/sync', async (_req, res) => {
+  try {
+    res.json(await syncFromERP());
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.get('/erp/status', async (_req, res) => {
+  const cache = await loadErpCache();
+  res.json({
+    configured: isErpConfigured(),
+    lastSyncAt: cache.last_sync_at,
+    counts: {
+      customers: cache.customers.length,
+      products: cache.products.length,
+      inProgressInvoices: cache.in_progress_invoices.length,
+      recentInvoices: cache.recent_invoices.length,
+      collections: cache.collections.length,
+    },
+  });
+});
+
+apiRouter.get('/reconciliation', async (req, res) => {
+  try {
+    const period = String(req.query.period || '').trim();
+    res.json(await getMonthlyReconciliation(period));
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/reconciliation/snapshot-erp', async (req, res) => {
+  try {
+    const period = String(req.body?.period || req.query.period || '').trim();
+    res.json(await snapshotMonthlyOpeningFromERP(period));
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.get('/audit', async (req, res) => {
+  try {
+    const from = String(req.query.from || '').trim() || '2026-11-01';
+    const to = String(req.query.to || '').trim();
+    res.json(await runCrossAudit(from, to));
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/audit/sync-statuses', async (req, res) => {
+  try {
+    const from = String(req.body?.from || req.query.from || '').trim() || '2026-11-01';
+    const to = String(req.body?.to || req.query.to || '').trim();
+    res.json(await syncOrderStatusesFromAudit(from, to));
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ---------------- VISION RECEIPT AUDITS ----------------
+apiRouter.post('/receipt-audits/analyze-upload', async (req, res) => {
+  try {
+    if (!isGeminiConfigured()) {
+      res.status(400).json({ success: false, error: 'GEMINI_API_KEY غير مضبوط في .env' });
+      return;
+    }
+    const { imageBase64, mimeType, captionHint, textData } = req.body || {};
+    if (!imageBase64) {
+      res.status(400).json({ success: false, error: 'لم يتم إرسال صورة' });
+      return;
+    }
+    const cleanB64 = String(imageBase64).replace(/^data:[^;]+;base64,/, '');
+    const buffer = Buffer.from(cleanB64, 'base64');
+    const saved = await runVisionAuditPipeline({
+      buffer,
+      mimeType: String(mimeType || 'image/jpeg'),
+      linkedRecordType: 'manual_test',
+      senderName: 'اختبار يدوي',
+      captionHint: String(captionHint || ''),
+      textData: textData || {},
+    });
+    res.json({ success: true, audit: saved });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/receipt-audits/:id/apply', async (req, res) => {
+  try {
+    const result = await applyReceiptAuditAmount(req.params.id);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.get('/receipt-audits/:id/signed-url', async (req, res) => {
+  try {
+    const audit = await db.getReceiptAuditById(req.params.id);
+    if (!audit?.storage_path) {
+      res.status(404).json({ error: 'لا يوجد ملف مرفق لهذا السجل' });
+      return;
+    }
+    const url = await db.createReceiptSignedUrl(audit.storage_path, 3600);
+    if (!url) {
+      res.status(500).json({ error: 'تعذر إنشاء رابط مؤقت للملف' });
+      return;
+    }
+    res.json({ url });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});

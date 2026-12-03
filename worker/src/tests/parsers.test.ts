@@ -1,0 +1,110 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  isOrderPart1,
+  isOrderPart2,
+  parseOrder,
+  parseQuickOrderCommand,
+} from '../parsers/order-parser';
+import {
+  parseExportedChat,
+  parseFactoryOutflow,
+  parseUnifiedTransfer,
+} from '../parsers/transfer-parser';
+
+test('Order parser handles full two-part construction order accurately', () => {
+  const part1 = `- عدد 75 ش كود G36
+وزن الشكارة 16ك
+حصوة الكتالوج
+ت بتاريخ/9/11/2026
+العنوان/ سبرباي - بجوار موقف سبرباي الجديد
+ا/ احمد سمير مبروك
+⬅️ برجاء ارسال عدد 1 بروه هديه للصنايعيه`;
+
+  const part2 = `- التحصيل ١٧٦٧٠
+01098085504`;
+
+  assert.equal(isOrderPart1(part1), true);
+  assert.equal(isOrderPart2(part2), true);
+
+  const parsed = parseOrder(part1, part2);
+  assert.equal(parsed.customerName, 'ا/ احمد سمير مبروك');
+  assert.equal(parsed.collectionAmount, 17670);
+  assert.equal(parsed.phone, '01098085504');
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].quantity, 75);
+  assert.equal(parsed.gifts.length, 1);
+  assert.equal(parsed.isComplete, true);
+});
+
+test('isOrderPart2 detects Eastern Arabic digits without phone number', () => {
+  assert.equal(isOrderPart2('التحصيل ١٦٨٥'), true);
+  assert.equal(isOrderPart2('تحصيل ٢٥٠٠'), true);
+  assert.equal(isOrderPart2('شكراً يا هندسة'), false);
+});
+
+test('Quick order commands support Arabic-Indic digits', () => {
+  assert.deepEqual(parseQuickOrderCommand('تعديل التحصيل ٤٥٠٠'), { type: 'amount', value: 4500 });
+  assert.deepEqual(parseQuickOrderCommand('تعديل الهاتف ٠١٠١٢٣٤٥٦٧٨'), { type: 'phone', value: '01012345678' });
+  assert.deepEqual(parseQuickOrderCommand('إلغاء الطلب'), { type: 'cancel' });
+});
+
+test('Unified strict transfer parser handles labeled and bare formats + smart routing', () => {
+  const inflowMsg = `نوع الحركة / وارد
+الراسل / عادل فتوح
+طريقة الدفع / فودافون1
+المبلغ / ٥٢٠٠
+المرسل إليه / المكتب
+البيان / تحصيل طلبية اليوم`;
+
+  const res = parseUnifiedTransfer(inflowMsg);
+  assert.equal(res.isValid, true);
+  assert.equal(res.isOutflow, false);
+  assert.equal(res.customerName, 'عادل فتوح');
+  assert.equal(res.amount, 5200);
+  assert.equal(res.recipient, 'فودافون 1'); // Must NOT confuse customer "عادل فتوح" with rep "محمد عادل"
+
+  const outflowMsg = `صادر
+محفظة المكتب
+انستاباي
+25000
+المصنع
+دفعة للمصنع`;
+
+  const outRes = parseUnifiedTransfer(outflowMsg);
+  assert.equal(outRes.isValid, true);
+  assert.equal(outRes.isOutflow, true);
+  assert.equal(outRes.amount, 25000);
+  assert.equal(outRes.method, 'إنستاباي');
+
+  const invalidMsg = `وارد
+أحمد
+غير معروف
+1000`;
+  const badRes = parseUnifiedTransfer(invalidMsg);
+  assert.equal(badRes.isValid, false);
+  assert.ok(badRes.errors.length >= 1);
+});
+
+test('Factory outflow parser ignores return permits and tiny numbers', () => {
+  assert.equal(parseFactoryOutflow('إذن مرتجع 5000', 'u1', 'موظف'), null);
+  assert.equal(parseFactoryOutflow('12 شيكارة', 'u1', 'موظف'), null);
+  const valid = parseFactoryOutflow('تحويل ١٥٠٠٠ للمصنع', 'u1', 'Mohamed Aboelezz');
+  assert.ok(valid);
+  assert.equal(valid.amount, 15000);
+  assert.equal(valid.channel, 'أ/ محمد أبو العز');
+});
+
+test('Exported WhatsApp chat parser extracts multi-line messages', () => {
+  const dump = `[22/11/2026, 10:15:00 AM] Ahmed: وارد
+م/ حسن
+فودافون2
+3000
+المكتب
+عربون`;
+  const msgs = parseExportedChat(dump);
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].dateStr, '22/11/2026');
+  assert.equal(msgs[0].sender, 'Ahmed');
+  assert.ok(msgs[0].body.includes('3000'));
+});
