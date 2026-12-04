@@ -21,11 +21,16 @@ export async function renderSettingsTab(container: HTMLElement, statusObj: BotSt
         ${
           statusObj?.qrDataUrl
             ? `
-          <div class="bg-white border-2 border-emerald-500 rounded-2xl p-6 text-center max-w-md mx-auto shadow">
+          <div id="liveQrBox" class="bg-white border-2 border-emerald-500 rounded-2xl p-6 text-center max-w-md mx-auto shadow">
             <h3 class="font-bold text-slate-900 mb-2">امسح رمز QR من WhatsApp Business</h3>
-            <img src="${statusObj.qrDataUrl}" alt="QR Code" class="w-60 h-60 mx-auto" />
+            <p class="text-[11px] text-slate-500 mb-3">يتحدث الرمز تلقائياً كل بضع ثوانٍ — افتح الأجهزة المرتبطة ⬅️ ربط جهاز</p>
+            <img id="liveQrImg" src="${statusObj.qrDataUrl}" alt="QR Code" class="w-60 h-60 mx-auto" />
           </div>`
-            : ''
+            : `<div id="liveQrBox" class="hidden bg-white border-2 border-emerald-500 rounded-2xl p-6 text-center max-w-md mx-auto shadow">
+            <h3 class="font-bold text-slate-900 mb-2">امسح رمز QR من WhatsApp Business</h3>
+            <p class="text-[11px] text-slate-500 mb-3">يتحدث الرمز تلقائياً كل بضع ثوانٍ — افتح الأجهزة المرتبطة ⬅️ ربط جهاز</p>
+            <img id="liveQrImg" src="" alt="QR Code" class="w-60 h-60 mx-auto" />
+          </div>`
         }
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">

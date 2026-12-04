@@ -146,6 +146,16 @@ async function pollBotStatus(): Promise<void> {
     } else {
       pill.innerHTML = `<span class="w-2.5 h-2.5 rounded-full bg-rose-500"></span><span>${st}</span>`;
     }
+    const qrBox = document.getElementById('liveQrBox');
+    const qrImg = document.getElementById('liveQrImg') as HTMLImageElement | null;
+    if (qrBox && qrImg) {
+      if (latestBotStatus.qrDataUrl && st === 'QR_READY') {
+        qrImg.src = latestBotStatus.qrDataUrl;
+        qrBox.classList.remove('hidden');
+      } else {
+        qrBox.classList.add('hidden');
+      }
+    }
   } catch {
     pill.innerHTML = '<span class="w-2.5 h-2.5 rounded-full bg-rose-500"></span><span>Worker متوقف</span>';
   }
