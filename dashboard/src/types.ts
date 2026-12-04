@@ -46,9 +46,11 @@ export interface TransferRecord {
   amount: number;
   method: string;
   recipient: string;
+  account_type?: string;
   channel: string;
   purpose: string;
   raw_text: string;
+  whatsapp_msg_id?: string | null;
   has_media: boolean;
   is_edited: boolean;
   edited_at: string | null;
@@ -65,6 +67,7 @@ export interface OutflowRecord {
   method: string;
   channel: string;
   sender: string;
+  whatsapp_msg_id?: string | null;
   has_receipt: boolean;
   notes: string;
   is_edited: boolean;
@@ -127,6 +130,7 @@ export interface BotSettingsRecord {
   work_end_time: string;
   off_days?: number[];
   office_wallet_opening_balance: number;
+  office_wallet_opening_date?: string;
   distributor_groups: Array<{ distributor: string; subCustomers: string[] }>;
 }
 

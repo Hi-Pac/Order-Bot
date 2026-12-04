@@ -2,6 +2,7 @@ import { isGeminiConfigured } from '../config/env';
 import { logger } from '../lib/logger';
 import { backgroundQueue } from '../lib/queue';
 import {
+  isSummaryTransferMessage,
   parseFactoryOutflow,
   parseLegacyTransfer,
   parseUnifiedTransfer,
@@ -116,6 +117,7 @@ function resolveOutflowChannelAndType(
 export async function handleTransferGroupMessage(ctx: TransferMessageContext): Promise<void> {
   if (ctx.settings.enable_transfers_processing === false) return;
   if (isTransfersBotNotice(ctx.body)) return;
+  if (isSummaryTransferMessage(ctx.body)) return;
 
   if (ctx.msgId) {
     const [existingTrf, existingOut] = await Promise.all([

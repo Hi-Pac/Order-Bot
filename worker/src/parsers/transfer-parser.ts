@@ -9,14 +9,27 @@ export interface AllowedMethodConfig {
 }
 
 export const ALLOWED_METHODS_CONFIG: AllowedMethodConfig[] = [
-  { key: 'فودافون1', canonical: 'فودافون1', display: 'فودافون كاش', recipientLabel: 'فودافون 1', regex: /^(?:فودافون\s*1|فودافون1|فودافون\s*كاش\s*1|خط\s*1)$/i },
-  { key: 'فودافون2', canonical: 'فودافون2', display: 'فودافون كاش', recipientLabel: 'فودافون 2', regex: /^(?:فودافون\s*2|فودافون2|فودافون\s*كاش\s*2|خط\s*2)$/i },
-  { key: 'محفظة', canonical: 'محفظة', display: 'فودافون كاش', recipientLabel: 'محفظة كاش', regex: /^(?:محفظة|محفظه|كاش|محفظة\s*كاش|فودافون|فودافون\s*كاش)$/i },
+  { key: 'فودافون1', canonical: 'فودافون1', display: 'فودافون كاش', recipientLabel: 'فودافون 1', regex: /^(?:فو?ا?د[ا]?فون\s*1|فو?ا?د[ا]?فون\s*كاش\s*1|خط\s*1)$/i },
+  { key: 'فودافون2', canonical: 'فودافون2', display: 'فودافون كاش', recipientLabel: 'فودافون 2', regex: /^(?:فو?ا?د[ا]?فون\s*2|فو?ا?د[ا]?فون\s*كاش\s*2|خط\s*2)$/i },
+  { key: 'محفظة', canonical: 'محفظة', display: 'فودافون كاش', recipientLabel: 'محفظة كاش', regex: /^(?:محفظ[ةه]|كاش|محفظ[ةه]\s*كاش|فو?ا?د[ا]?فون|فو?ا?د[ا]?فون\s*كاش)$/i },
   { key: 'انستاباي', canonical: 'انستاباي', display: 'إنستاباي', recipientLabel: 'إنستاباي', regex: /^(?:انستاباي|انستا\s*باي|انستا|إنستاباي|إنستا|instapay)$/i },
   { key: 'بنكي', canonical: 'بنكي', display: 'تحويل بنكي', recipientLabel: 'المصنع', regex: /^(?:بنكي|بنك|تحويل\s*بنكي|حساب\s*بنكي)$/i },
   { key: 'نقدي', canonical: 'نقدي', display: 'نقدي', recipientLabel: 'خزينة المكتب', regex: /^(?:نقدي|نقدى|يدوي|خزينة|خزينه)$/i },
   { key: 'شيك', canonical: 'شيك', display: 'شيك', recipientLabel: 'شيك مصرفي', regex: /^(?:شيك|شيكات|شيك\s*مصرفي)$/i },
 ];
+
+/**
+ * Detects aggregate/summary total messages (e.g. "اجمالى التحويل /85000 جنيه المصنع")
+ * so they are NEVER double-counted as a separate transfer or outflow.
+ */
+export function isSummaryTransferMessage(text: string): boolean {
+  if (!text) return false;
+  const norm = normalizeArabicDigits(cleanText(text));
+  return (
+    /(?:إجمال[يى]|اجمال[يى]|الإجمال[يى]|الاجمال[يى]|مجموع)\s*(?:ال)?(?:تحويل(?:ات)?|المنصرف(?:ات)?|المدفوعات|التحصيل(?:ات)?)/i.test(norm) ||
+    /(?:^|\n)\s*(?:إجمال[يى]|اجمال[يى]|الإجمال[يى]|الاجمال[يى])\s*[:/=\-\s]*\d/i.test(norm)
+  );
+}
 
 export interface UnifiedTransferResult {
   isValid: boolean;
@@ -70,11 +83,13 @@ export interface FactoryOutflowParsed {
 
 function matchPaymentMethod(rawMethod: string, exactOnly = false): AllowedMethodConfig | null {
   if (!rawMethod) return null;
-  const clean = rawMethod.trim().replace(/^[:/=\-\s]+/, '');
+  const clean = normalizeArabicDigits(rawMethod.trim()).replace(/^[:/=\-\s]+/, '');
   for (const m of ALLOWED_METHODS_CONFIG) {
     if (m.regex.test(clean) || clean.toLowerCase() === m.key) return m;
   }
   if (exactOnly) return null;
+  if (/فو?ا?د[ا]?فون\s*(?:كاش\s*)?1/i.test(clean)) return ALLOWED_METHODS_CONFIG[0];
+  if (/فو?ا?د[ا]?فون\s*(?:كاش\s*)?2/i.test(clean)) return ALLOWED_METHODS_CONFIG[1];
   for (const m of ALLOWED_METHODS_CONFIG) {
     if (clean.includes(m.key)) return m;
   }
@@ -103,6 +118,30 @@ export function parseUnifiedTransfer(text: string): UnifiedTransferResult {
       missing: ['كل البيانات'],
       notes: [],
       rawText: '',
+    };
+  }
+
+  if (isSummaryTransferMessage(text)) {
+    return {
+      isValid: false,
+      movementType: '',
+      isOutflow: false,
+      customerName: '',
+      sender: '',
+      method: '',
+      methodKey: '',
+      amount: 0,
+      recipient: '',
+      beneficiary: '',
+      rawRecipient: '',
+      statement: '',
+      purpose: '',
+      channel: '',
+      accountType: '',
+      errors: ['رسالة ملخص إجمالي وليست حركة تحويل منفردة'],
+      missing: [],
+      notes: [],
+      rawText: text,
     };
   }
 
@@ -338,7 +377,7 @@ export function parseUnifiedTransfer(text: string): UnifiedTransferResult {
     }
   }
 
-  const isWalletAsRec = isOutflow && /(?:فودافون|محفظ[ةه]|مكتب|خزين[ةه])/i.test(recipientRaw);
+  const isWalletAsRec = isOutflow && /(?:فو?ا?د[ا]?فون|محفظ[ةه]|مكتب|خزين[ةه])/i.test(recipientRaw);
   const finalBeneficiary = isWalletAsRec ? senderRaw || recipientRaw : recipientRaw || 'المصنع';
   if (isWalletAsRec) {
     if (recLower.includes('1')) resolvedChannel = 'محفظة كاش المكتب (فودافون 1)';
@@ -483,6 +522,10 @@ export function parseLegacyTransfer(text: string): LegacyTransferResult {
 export function parseFactoryOutflow(text: string, sender: string, senderName: string): FactoryOutflowParsed | null {
   const norm = normalizeArabicDigits(cleanText(text));
   if (/إذن\s*مرتجع|اذن\s*مرتجع|إذن\s*معالجه|اذن\s*معالجه/i.test(norm)) {
+    return null;
+  }
+  // Never double-count daily/batch summary totals (e.g. "اجمالى التحويل /85000 جنيه المصنع")
+  if (isSummaryTransferMessage(norm)) {
     return null;
   }
   const numMatch = norm.match(/\d+(?:\.\d+)?/);

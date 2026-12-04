@@ -15,18 +15,29 @@ export interface OverviewInputs {
 export function computeOfficeWalletLive(
   transfers: TransferRecord[],
   outflows: OutflowRecord[],
-  openingBalance = 52317.27
+  openingBalance = 52317.27,
+  openingDateYmd = '2026-11-01'
 ): { opening: number; inTotal: number; outTotal: number; balance: number } {
   let inTotal = 0;
   for (const t of transfers) {
+    const ymd = toCairoYmd(t.message_ts);
+    if (ymd && ymd < openingDateYmd) continue;
     const r = (t.recipient || '').toLowerCase();
-    if (r.includes('محفظة المكتب') || r.includes('فودافون 1') || r.includes('فودافون 2') || r.includes('فودافون كاش')) {
+    const acc = (t.account_type || '').toLowerCase();
+    if (r.includes('أبو العز') || r.includes('ابو العز') || r.includes('عادل') || r.includes('مصنع')) continue;
+    if (
+      acc.startsWith('محفظة_المكتب') ||
+      r.includes('محفظة المكتب') ||
+      /فو?ا?د[ا]?فون\s*(?:كاش|1|2)/i.test(r)
+    ) {
       inTotal += Number(t.amount) || 0;
     }
   }
 
   let outTotal = 0;
   for (const o of outflows) {
+    const ymd = toCairoYmd(o.message_ts);
+    if (ymd && ymd < openingDateYmd) continue;
     const amt = Number(o.amount) || 0;
     const ch = (o.channel || '').toLowerCase();
     const sn = (o.sender || '').toLowerCase();
@@ -45,9 +56,7 @@ export function computeOfficeWalletLive(
     if (ch.includes('عادل') || sn.includes('adel') || tp.includes('عادل') || nt.includes('عادل')) continue;
     if (
       ch.includes('مكتب') ||
-      ch.includes('فودافون 1') ||
-      ch.includes('فودافون 2') ||
-      ch.includes('فودافون كاش') ||
+      /فو?ا?د[ا]?فون\s*(?:كاش|1|2)/i.test(ch) ||
       tp.includes('إكرامية') ||
       tp.includes('نقدي')
     ) {
@@ -57,8 +66,8 @@ export function computeOfficeWalletLive(
 
   return {
     opening: openingBalance,
-    inTotal,
-    outTotal,
+    inTotal: Math.round(inTotal * 100) / 100,
+    outTotal: Math.round(outTotal * 100) / 100,
     balance: Math.round((openingBalance + inTotal - outTotal) * 100) / 100,
   };
 }
@@ -139,7 +148,8 @@ export function renderOverviewTab(container: HTMLElement, data: OverviewInputs):
   const unresolvedReceipts = data.receiptAudits.filter((a) => !a.resolved && a.audit_status !== 'matched').length;
 
   const opening = Number(data.settings?.office_wallet_opening_balance ?? 52317.27);
-  const wallet = computeOfficeWalletLive(data.transfers, data.outflows, opening);
+  const openingDate = data.settings?.office_wallet_opening_date || '2026-11-01';
+  const wallet = computeOfficeWalletLive(data.transfers, data.outflows, opening, openingDate);
 
   // Payment Channels breakdown
   const channelTotals = new Map<string, number>();

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { computeErpWalletRunningBalances } from '../lib/erp-client';
 import { computeCrossAudit } from '../services/audit-engine';
 import { computeReconciliation, normalizePeriodYm } from '../services/reconciliation';
 import { BotOrder, BotOutflow, BotTransfer, ErpSyncCache } from '../types/models';
@@ -155,4 +156,49 @@ test('Cross-Audit Radar matches via distributor fallback and uses configurable o
   assert.equal(report.summary.orders.matched, 1);
   // Wallet balance = configurable 60000 + 2500 - 1000 = 61500
   assert.equal(report.summary.wallet.botWalletBalance, 61500);
+});
+
+test('ERP wallet running balance and Cross-Audit variance match 100% with openingDate guard', () => {
+  const erpLedger = computeErpWalletRunningBalances(
+    [
+      { id: 'w1', date: '2026-10-20', direction: 'out', amount: 46732.4, balance: 0 },
+      { id: 'w2', date: '2026-11-10', direction: 'in', amount: 474985, balance: 0 },
+      { id: 'w3', date: '2026-12-01', direction: 'out', amount: 450115, balance: 0 },
+    ],
+    99049.67
+  );
+  // Latest ERP entry (index 0) must hold exact live balance: 99049.67 - 46732.4 + 474985 - 450115 = 77187.27
+  assert.equal(erpLedger[0].balance, 77187.27);
+
+  const report = computeCrossAudit({
+    fromYMD: '2026-11-01',
+    toYMD: '2026-12-04',
+    orders: [],
+    transfers: [
+      baseTransfer({ id: 'old', message_ts: '2026-10-15T10:00:00+02:00', amount: 99999 }), // Must be excluded (< 2026-11-01)
+      baseTransfer({ id: 't1', message_ts: '2026-11-10T10:00:00+02:00', amount: 471485, recipient: 'فودافون 1' }),
+      baseTransfer({ id: 't2', message_ts: '2026-12-03T10:00:00+02:00', amount: 3500, recipient: 'فوادافون 1', account_type: 'أخرى' }),
+    ],
+    outflows: [
+      baseOutflow({ id: 'o1', message_ts: '2026-12-01T10:00:00+02:00', amount: 450115 }),
+    ],
+    erpCache: {
+      last_sync_at: '2026-12-04T12:00:00Z',
+      customers: [],
+      products: [],
+      in_progress_invoices: [],
+      recent_invoices: [],
+      collections: [],
+      wallet_ledger: erpLedger,
+      factory_payments: [],
+      office_payments: [],
+    },
+    openingBalance: 52317.27,
+    openingDateYMD: '2026-11-01',
+    distributorGroups: [],
+  });
+
+  assert.equal(report.summary.wallet.botWalletBalance, 77187.27);
+  assert.equal(report.summary.wallet.erpLatestWalletBal, 77187.27);
+  assert.equal(report.summary.wallet.walletVariance, 0);
 });

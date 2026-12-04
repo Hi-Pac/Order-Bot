@@ -14,6 +14,7 @@ interface AuditReport {
       botOfficeOut: number;
       botWalletBalance: number;
       erpLatestWalletBal: number | null;
+      walletVariance?: number | null;
       botFactoryTotal: number;
       erpFactoryTotal: number;
     };
@@ -117,8 +118,15 @@ function draw(container: HTMLElement): void {
           <p class="text-[11px] text-slate-400">افتتاحي: ${formatMoney(w?.openingBalance)}</p>
         </div>
         <div class="kpi-card bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-          <p class="text-xs font-bold text-slate-500">آخر رصيد محفظة بالـ ERP</p>
+          <p class="text-xs font-bold text-slate-500">رصيد المحفظة الرسمي بالـ ERP</p>
           <p class="text-xl font-black text-indigo-700 mt-1 font-mono">${w?.erpLatestWalletBal !== null && w?.erpLatestWalletBal !== undefined ? formatMoney(w.erpLatestWalletBal) : '-'}</p>
+          ${
+            w?.walletVariance !== null && w?.walletVariance !== undefined
+              ? Math.abs(w.walletVariance) < 0.01
+                ? '<p class="text-[11px] font-bold text-emerald-600 mt-0.5">✅ متطابق 100% مع البوت</p>'
+                : `<p class="text-[11px] font-bold text-rose-600 mt-0.5">⚠️ فرق: ${formatMoney(w.walletVariance)}</p>`
+              : ''
+          }
         </div>
         <div class="kpi-card bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <p class="text-xs font-bold text-slate-500">تحويلات المصنع (البوت / ERP)</p>

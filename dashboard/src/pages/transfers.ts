@@ -344,6 +344,10 @@ export function renderTransfersTab(
     btn.addEventListener('click', async () => {
       const id = btn.dataset.trfDelete!;
       if (!confirm(`هل تريد حذف التحويل ${id} نهائياً؟`)) return;
+      const target = state.all.find((t) => t.id === id);
+      if (target?.whatsapp_msg_id) {
+        await getSupabase().from('bot_deleted_msg_ids').upsert({ msg_id: target.whatsapp_msg_id }, { onConflict: 'msg_id' });
+      }
       const { error } = await getSupabase().from('bot_transfers').delete().eq('id', id);
       if (error) showToast('فشل الحذف', 'error');
       else showToast('تم حذف التحويل', 'success');

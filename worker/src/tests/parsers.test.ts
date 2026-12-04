@@ -86,13 +86,36 @@ test('Unified strict transfer parser handles labeled and bare formats + smart ro
   assert.ok(badRes.errors.length >= 1);
 });
 
-test('Factory outflow parser ignores return permits and tiny numbers', () => {
+test('Factory outflow parser ignores return permits, summary totals, and tiny numbers', () => {
   assert.equal(parseFactoryOutflow('إذن مرتجع 5000', 'u1', 'موظف'), null);
+  assert.equal(parseFactoryOutflow('اجمالى التحويل /85000 جنيه\nالمصنع', 'u1', 'موظف'), null);
+  assert.equal(parseFactoryOutflow('إجمالي التحويلات 120000 للمصنع', 'u1', 'موظف'), null);
   assert.equal(parseFactoryOutflow('12 شيكارة', 'u1', 'موظف'), null);
   const valid = parseFactoryOutflow('تحويل ١٥٠٠٠ للمصنع', 'u1', 'Mohamed Aboelezz');
   assert.ok(valid);
   assert.equal(valid.amount, 15000);
   assert.equal(valid.channel, 'أ/ محمد أبو العز');
+});
+
+test('Unified transfer parser tolerates Vodafone typos and rejects summary messages', () => {
+  const typoMsg = `وارد
+محمد عبدالله
+3500
+فوادافون 1
+المكتب
+تحصيل طلبية استلمت اليوم`;
+  const parsed = parseUnifiedTransfer(typoMsg);
+  assert.equal(parsed.isValid, true);
+  assert.equal(parsed.isOutflow, false);
+  assert.equal(parsed.amount, 3500);
+  assert.equal(parsed.methodKey, 'فودافون1');
+  assert.equal(parsed.recipient, 'فودافون 1');
+  assert.equal(parsed.accountType, 'محفظة_المكتب_1');
+
+  const summaryMsg = `اجمالى التحويل /85000 جنيه
+المصنع`;
+  const sumRes = parseUnifiedTransfer(summaryMsg);
+  assert.equal(sumRes.isValid, false);
 });
 
 test('Exported WhatsApp chat parser extracts multi-line messages', () => {

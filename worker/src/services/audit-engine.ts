@@ -52,7 +52,47 @@ export interface CrossAuditInput {
   outflows: BotOutflow[];
   erpCache: ErpSyncCache;
   openingBalance: number;
+  openingDateYMD?: string;
   distributorGroups: DistributorGroup[];
+}
+
+export function isOfficeWalletTransfer(t: Pick<BotTransfer, 'recipient' | 'account_type'>): boolean {
+  const r = (t.recipient || '').toLowerCase();
+  const acc = (t.account_type || '').toLowerCase();
+  if (r.includes('أبو العز') || r.includes('ابو العز') || r.includes('عادل') || r.includes('مصنع')) {
+    return false;
+  }
+  if (acc.startsWith('محفظة_المكتب')) return true;
+  return (
+    r.includes('محفظة المكتب') ||
+    /فو?ا?د[ا]?فون\s*(?:كاش|1|2)/i.test(r)
+  );
+}
+
+export function isOfficeWalletOutflow(o: Pick<BotOutflow, 'channel' | 'sender' | 'type' | 'notes'>): boolean {
+  const ch = (o.channel || '').toLowerCase();
+  const sn = (o.sender || '').toLowerCase();
+  const tp = (o.type || '').toLowerCase();
+  const nt = (o.notes || '').toLowerCase();
+  if (
+    ch.includes('أبو العز') ||
+    ch.includes('ابو العز') ||
+    sn.includes('aboelezz') ||
+    tp.includes('أبو العز') ||
+    nt.includes('أبو العز') ||
+    nt.includes('ابو العز')
+  ) {
+    return false;
+  }
+  if (ch.includes('عادل') || sn.includes('adel') || tp.includes('عادل') || nt.includes('عادل')) {
+    return false;
+  }
+  return (
+    ch.includes('مكتب') ||
+    /فو?ا?د[ا]?فون\s*(?:كاش|1|2)/i.test(ch) ||
+    tp.includes('إكرامية') ||
+    tp.includes('نقدي')
+  );
 }
 
 export function computeCrossAudit(input: CrossAuditInput) {
@@ -387,11 +427,13 @@ export function computeCrossAudit(input: CrossAuditInput) {
   }
   transfersAuditRows.sort((a, b) => String(b.ymd || '').localeCompare(String(a.ymd || '')));
 
-  // 3. WALLET & FACTORY COMPARISON (Opening balance comes from bot_settings!)
+  // 3. WALLET & FACTORY COMPARISON (Opening balance & date come from bot_settings!)
+  const walletStartYMD = input.openingDateYMD || '2026-11-01';
   let botOfficeIn = 0;
   for (const t of input.transfers) {
-    const r = (t.recipient || '').toLowerCase();
-    if (r.includes('محفظة المكتب') || r.includes('فودافون 1') || r.includes('فودافون 2') || r.includes('فودافون كاش')) {
+    const ymd = toCairoYMD(t.message_ts || t.created_at);
+    if (ymd && ymd < walletStartYMD) continue;
+    if (isOfficeWalletTransfer(t)) {
       botOfficeIn += Number(t.amount) || 0;
     }
   }
@@ -400,32 +442,13 @@ export function computeCrossAudit(input: CrossAuditInput) {
   let botFactoryTotal = 0;
   for (const o of input.outflows) {
     const amt = Number(o.amount) || 0;
-    const ch = (o.channel || '').toLowerCase();
-    const sn = (o.sender || '').toLowerCase();
     const tp = (o.type || '').toLowerCase();
-    const nt = (o.notes || '').toLowerCase();
     if (tp.includes('مصنع') || (o.beneficiary || '').includes('مصنع')) {
       botFactoryTotal += amt;
     }
-    if (
-      ch.includes('أبو العز') ||
-      ch.includes('ابو العز') ||
-      sn.includes('aboelezz') ||
-      tp.includes('أبو العز') ||
-      nt.includes('أبو العز') ||
-      nt.includes('ابو العز')
-    ) {
-      continue;
-    }
-    if (ch.includes('عادل') || sn.includes('adel') || tp.includes('عادل') || nt.includes('عادل')) continue;
-    if (
-      ch.includes('مكتب') ||
-      ch.includes('فودافون 1') ||
-      ch.includes('فودافون 2') ||
-      ch.includes('فودافون كاش') ||
-      tp.includes('إكرامية') ||
-      tp.includes('نقدي')
-    ) {
+    const ymd = toCairoYMD(o.message_ts || o.created_at);
+    if (ymd && ymd < walletStartYMD) continue;
+    if (isOfficeWalletOutflow(o)) {
       botOfficeOut += amt;
     }
   }
@@ -446,6 +469,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
     input.erpCache.wallet_ledger?.[0]?.balance !== undefined && input.erpCache.wallet_ledger?.[0]?.balance !== null
       ? round2(Number(input.erpCache.wallet_ledger[0].balance))
       : null;
+  const walletVariance = erpLatestWalletBal !== null ? round2(botWalletBalance - erpLatestWalletBal) : null;
 
   const erpFactoryTotal = round2(
     (input.erpCache.factory_payments || [])
@@ -477,6 +501,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
         erpWalletIn,
         erpWalletOut,
         erpLatestWalletBal,
+        walletVariance,
         botFactoryTotal: round2(botFactoryTotal),
         erpFactoryTotal,
       },
@@ -503,6 +528,7 @@ export async function runCrossAudit(fromYMD = '2026-11-01', toYMD = '') {
     outflows,
     erpCache,
     openingBalance: Number(settings.office_wallet_opening_balance) || 52317.27,
+    openingDateYMD: settings.office_wallet_opening_date || '2026-11-01',
     distributorGroups: settings.distributor_groups || [],
   });
 }
