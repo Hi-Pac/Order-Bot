@@ -79,10 +79,10 @@ function renderShell(root: HTMLElement, userEmail: string): void {
         </nav>
 
         <div class="flex items-center gap-2">
-          <div id="botStatusPill" class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-800 text-xs font-bold border border-slate-700">
+          <button id="botStatusPill" type="button" class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-xs font-bold border border-slate-700 cursor-pointer">
             <span class="w-2.5 h-2.5 rounded-full bg-yellow-400 animate-pulse"></span>
             <span>جاري الفحص...</span>
-          </div>
+          </button>
           <button id="btnSignOut" title="${userEmail}" class="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-700 text-xs font-bold border border-slate-700 cursor-pointer">
             <i class="fa-solid fa-right-from-bracket"></i>
           </button>
@@ -90,7 +90,25 @@ function renderShell(root: HTMLElement, userEmail: string): void {
       </div>
     </header>
 
+    <div id="globalQrBanner" class="hidden max-w-md mx-auto mt-5 px-4">
+      <div class="bg-white border-2 border-emerald-500 rounded-2xl p-5 text-center shadow-lg">
+        <div class="text-xs font-extrabold text-emerald-700 mb-1">📱 ربط واتساب مطلوب (مرة واحدة فقط)</div>
+        <h3 class="font-bold text-slate-900 text-sm mb-1">امسح رمز QR من WhatsApp Business</h3>
+        <p class="text-[11px] text-slate-500 mb-3">الأجهزة المرتبطة ⬅️ ربط جهاز (يتحدث الرمز تلقائياً)</p>
+        <img id="globalQrImg" src="" alt="WhatsApp QR Code" class="w-56 h-56 mx-auto" />
+      </div>
+    </div>
+
     <main id="tabContent" class="max-w-7xl mx-auto px-4 py-6"></main>`;
+
+  root.querySelector('#botStatusPill')?.addEventListener('click', () => {
+    activeTab = 'settings';
+    root.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === 'settings');
+      b.classList.toggle('text-slate-300', b.dataset.tab !== 'settings');
+    });
+    renderCurrentTab();
+  });
 
   root.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -146,6 +164,17 @@ async function pollBotStatus(): Promise<void> {
     } else {
       pill.innerHTML = `<span class="w-2.5 h-2.5 rounded-full bg-rose-500"></span><span>${st}</span>`;
     }
+    const globalQrBanner = document.getElementById('globalQrBanner');
+    const globalQrImg = document.getElementById('globalQrImg') as HTMLImageElement | null;
+    if (globalQrBanner && globalQrImg) {
+      if (latestBotStatus.qrDataUrl && st === 'QR_READY' && activeTab !== 'settings') {
+        globalQrImg.src = latestBotStatus.qrDataUrl;
+        globalQrBanner.classList.remove('hidden');
+      } else {
+        globalQrBanner.classList.add('hidden');
+      }
+    }
+
     const qrBox = document.getElementById('liveQrBox');
     const qrImg = document.getElementById('liveQrImg') as HTMLImageElement | null;
     if (qrBox && qrImg) {
