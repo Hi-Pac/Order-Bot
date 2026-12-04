@@ -3,13 +3,20 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>بوابة إدارة الطلبيات والتحويلات المالية — V2</title>
+  <meta name="theme-color" content="#0b1726" />
+  <meta name="description" content="بوابة الحرمين السحابية لإدارة طلبيات وسط الدلتا والتحويلات المالية والتدقيق الذكي" />
+  <title>بوابة الحرمين — إدارة الطلبيات والتحويلات V2</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" />
-  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
 </head>
-<body class="bg-slate-50 text-slate-800 min-h-screen">
+<body class="bg-slate-50 text-slate-800 min-h-screen antialiased selection:bg-emerald-500/20 selection:text-emerald-900">
   <div id="app"></div>
-  <div id="toastContainer" class="fixed bottom-5 left-5 z-50 space-y-2 max-w-sm"></div>
+  <div id="modalRoot"></div>
+  <div id="toastContainer" class="fixed bottom-5 left-5 z-[70] space-y-2 max-w-sm"></div>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

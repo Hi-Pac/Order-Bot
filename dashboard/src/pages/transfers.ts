@@ -1,20 +1,42 @@
 import { getSupabase } from '../lib/supabase';
-import { escapeHtml, formatMoney, showToast } from '../lib/utils';
+import {
+  closeModal,
+  DatePreset,
+  escapeHtml,
+  formatMoney,
+  matchesDatePreset,
+  openModal,
+  showToast,
+} from '../lib/utils';
 import { workerDownloadExcel, workerFetch } from '../lib/workerApi';
-import { TransferRecord } from '../types';
+import { OutflowRecord, TransferRecord } from '../types';
+import { computeOfficeWalletLive } from './overview';
 
 const state = {
   all: [] as TransferRecord[],
   search: '',
   methodFilter: 'الكل',
+  recipientFilter: 'الكل',
+  datePreset: 'all' as DatePreset,
 };
+
+export function getTransfersCache(): TransferRecord[] {
+  return state.all;
+}
+
+export function setTransfersSearch(q: string): void {
+  state.search = q;
+  state.methodFilter = 'الكل';
+  state.recipientFilter = 'الكل';
+  state.datePreset = 'all';
+}
 
 export async function loadTransfersData(): Promise<TransferRecord[]> {
   const { data, error } = await getSupabase()
     .from('bot_transfers')
     .select('*')
     .order('message_ts', { ascending: false })
-    .limit(1000);
+    .limit(1500);
   if (error) throw error;
   state.all = (data || []) as TransferRecord[];
   const badge = document.getElementById('badgeTransfersCount');
@@ -22,9 +44,80 @@ export async function loadTransfersData(): Promise<TransferRecord[]> {
   return state.all;
 }
 
-export function renderTransfersTab(container: HTMLElement): void {
+function openEditTransferModal(trf: TransferRecord, onUpdated: () => Promise<void>): void {
+  const body = openModal(
+    `تعديل بيانات التحويل — ${trf.id}`,
+    `
+      <form id="editTransferForm" class="space-y-4">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block font-bold text-slate-600 mb-1">اسم العميل / الراسل</label>
+            <input name="customer_name" type="text" value="${escapeHtml(trf.customer_name)}" class="w-full px-3 py-2 rounded-xl border border-slate-300" />
+          </div>
+          <div>
+            <label class="block font-bold text-slate-600 mb-1">المبلغ (ج.م)</label>
+            <input name="amount" type="number" step="0.01" min="1" value="${Number(trf.amount) || 0}" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono font-bold text-emerald-700" />
+          </div>
+          <div>
+            <label class="block font-bold text-slate-600 mb-1">طريقة الدفع</label>
+            <select name="method" class="w-full px-3 py-2 rounded-xl border border-slate-300 font-bold">
+              ${['فودافون كاش', 'إنستاباي', 'تحويل بنكي', 'نقدي', 'شيك']
+                .map((m) => `<option value="${m}" ${trf.method === m ? 'selected' : ''}>${m}</option>`)
+                .join('')}
+            </select>
+          </div>
+          <div>
+            <label class="block font-bold text-slate-600 mb-1">الحساب المستلم</label>
+            <input name="recipient" type="text" value="${escapeHtml(trf.recipient)}" class="w-full px-3 py-2 rounded-xl border border-slate-300" />
+          </div>
+        </div>
+        <div>
+          <label class="block font-bold text-slate-600 mb-1">البيان / الغرض</label>
+          <input name="purpose" type="text" value="${escapeHtml(trf.purpose)}" class="w-full px-3 py-2 rounded-xl border border-slate-300" />
+        </div>
+        <div class="bg-slate-50 p-3 rounded-2xl border border-slate-200">
+          <div class="font-bold text-slate-700 mb-1">📩 نص رسالة الواتساب الأصلية:</div>
+          <pre class="whitespace-pre-wrap text-[11px] text-slate-600 font-sans">${escapeHtml(trf.raw_text || '-')}</pre>
+        </div>
+        <div class="flex justify-end pt-2 border-t border-slate-200">
+          <button type="submit" class="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold cursor-pointer">
+            <i class="fa-solid fa-floppy-disk"></i> حفظ التعديلات
+          </button>
+        </div>
+      </form>`
+  );
+
+  body.querySelector<HTMLFormElement>('#editTransferForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target as HTMLFormElement);
+    const patch = {
+      customer_name: String(fd.get('customer_name') || '').trim(),
+      amount: Number(fd.get('amount')) || trf.amount,
+      method: String(fd.get('method') || trf.method),
+      recipient: String(fd.get('recipient') || '').trim(),
+      purpose: String(fd.get('purpose') || '').trim(),
+      is_edited: true,
+    };
+    const { error } = await getSupabase().from('bot_transfers').update(patch).eq('id', trf.id);
+    if (error) {
+      showToast(`فشل التحديث: ${error.message}`, 'error');
+      return;
+    }
+    showToast('تم حفظ تعديل التحويل في Supabase ✅', 'success');
+    closeModal();
+    await onUpdated();
+  });
+}
+
+export function renderTransfersTab(
+  container: HTMLElement,
+  outflows: OutflowRecord[] = [],
+  openingBalance = 52317.27
+): void {
   const filtered = state.all.filter((t) => {
+    if (!matchesDatePreset(t.message_ts, state.datePreset)) return false;
     if (state.methodFilter !== 'الكل' && !(t.method || '').includes(state.methodFilter)) return false;
+    if (state.recipientFilter !== 'الكل' && !(t.recipient || '').includes(state.recipientFilter)) return false;
     if (state.search) {
       const q = state.search.toLowerCase();
       const hay = `${t.id} ${t.customer_name} ${t.recipient} ${t.purpose} ${t.method}`.toLowerCase();
@@ -34,54 +127,88 @@ export function renderTransfersTab(container: HTMLElement): void {
   });
 
   const totalAmount = filtered.reduce((s, t) => s + (Number(t.amount) || 0), 0);
-  const officeWalletIn = state.all
-    .filter((t) => /محفظة المكتب|فودافون 1|فودافون 2|فودافون كاش/.test(t.recipient || ''))
-    .reduce((s, t) => s + (Number(t.amount) || 0), 0);
-  const instaTotal = state.all
+  const wallet = computeOfficeWalletLive(state.all, outflows, openingBalance);
+  const instaTotal = filtered
     .filter((t) => (t.method || '').includes('إنستا'))
     .reduce((s, t) => s + (Number(t.amount) || 0), 0);
 
   container.innerHTML = `
-    <div class="space-y-5">
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+    <div class="space-y-5 animate-fade-in">
+      <!-- Live Office Wallet Hero Strip -->
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div class="rounded-2xl p-5 text-white shadow-lg" style="background: linear-gradient(135deg, #064e3b 0%, #0f172a 100%);">
+          <p class="text-xs font-bold text-emerald-300">💰 رصيد محفظة المكتب الصافي الآن</p>
+          <p class="text-2xl font-black font-mono mt-1">${formatMoney(wallet.balance)}</p>
+          <p class="text-[11px] text-slate-300 mt-1 font-mono">افتتاحي ${formatMoney(wallet.opening)} + وارد ${formatMoney(wallet.inTotal)} - منصرف ${formatMoney(wallet.outTotal)}</p>
+        </div>
+        <div class="kpi-card bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
           <p class="text-xs font-bold text-slate-500">إجمالي التحويلات المعروضة (${filtered.length})</p>
-          <p class="text-2xl font-extrabold text-indigo-700 mt-1 font-mono">${formatMoney(totalAmount)}</p>
+          <p class="text-2xl font-black text-indigo-700 mt-1 font-mono">${formatMoney(totalAmount)}</p>
         </div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-          <p class="text-xs font-bold text-slate-500">وارد محفظة المكتب (فودافون 1 + 2)</p>
-          <p class="text-2xl font-extrabold text-emerald-700 mt-1 font-mono">${formatMoney(officeWalletIn)}</p>
-        </div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-          <p class="text-xs font-bold text-slate-500">إجمالي إنستاباي</p>
-          <p class="text-2xl font-extrabold text-violet-700 mt-1 font-mono">${formatMoney(instaTotal)}</p>
+        <div class="kpi-card bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+          <p class="text-xs font-bold text-slate-500">إجمالي إنستاباي في الفلتر</p>
+          <p class="text-2xl font-black text-violet-700 mt-1 font-mono">${formatMoney(instaTotal)}</p>
         </div>
       </div>
 
-      <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-1.5 text-xs font-bold">
-          ${['الكل', 'فودافون', 'إنستا', 'بنكي', 'نقدي']
-            .map(
-              (m) => `
-            <button data-trf-method="${m}" class="px-3 py-1.5 rounded-xl border transition cursor-pointer ${
-                state.methodFilter === m
-                  ? 'bg-indigo-600 text-white border-indigo-600'
-                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-              }">${m}</button>`
-            )
-            .join('')}
+      <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5 text-xs font-bold">
+            ${['الكل', 'فودافون', 'إنستا', 'بنكي', 'نقدي']
+              .map(
+                (m) => `
+              <button data-trf-method="${m}" class="px-3 py-1.5 rounded-xl border transition cursor-pointer ${
+                  state.methodFilter === m
+                    ? 'bg-indigo-600 text-white border-indigo-600'
+                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                }">${m}</button>`
+              )
+              .join('')}
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <input id="transfersSearchInput" type="text" value="${escapeHtml(state.search)}"
+              placeholder="بحث بالعميل أو المستلم أو البيان..."
+              class="px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-xl outline-none focus:border-indigo-600 w-56" />
+            <button id="btnOpenImportChat" class="px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold cursor-pointer">
+              <i class="fa-solid fa-file-import"></i> استيراد شات
+            </button>
+            <button id="btnExportTransfersExcel" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer">
+              <i class="fa-solid fa-file-excel"></i> تصدير Excel
+            </button>
+          </div>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
-          <input id="transfersSearchInput" type="text" value="${escapeHtml(state.search)}"
-            placeholder="بحث باسم العميل أو المستلم أو البيان..."
-            class="px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-xl outline-none focus:border-indigo-600 w-60" />
-          <button id="btnOpenImportChat" class="px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold cursor-pointer">
-            <i class="fa-solid fa-file-import"></i> استيراد شات
-          </button>
-          <button id="btnExportTransfersExcel" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer">
-            <i class="fa-solid fa-file-excel"></i> تصدير Excel
-          </button>
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="font-bold text-slate-500">الحساب:</span>
+            ${['الكل', 'فودافون 1', 'فودافون 2', 'محفظة المكتب', 'أبو العز', 'عادل', 'المصنع']
+              .map(
+                (r) => `
+              <button data-trf-rec="${r}" class="px-2.5 py-1 rounded-lg font-bold border cursor-pointer ${
+                  state.recipientFilter === r ? 'bg-slate-800 text-white border-slate-800' : 'bg-slate-50 text-slate-600 border-slate-200'
+                }">${r}</button>`
+              )
+              .join('')}
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            ${(
+              [
+                ['all', 'الكل'],
+                ['today', 'اليوم'],
+                ['yesterday', 'أمس'],
+                ['7d', '7 أيام'],
+                ['month', 'الشهر'],
+              ] as const
+            )
+              .map(
+                ([k, lbl]) => `
+              <button data-trf-date="${k}" class="px-2.5 py-1 rounded-lg font-bold border cursor-pointer ${
+                  state.datePreset === k ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-slate-50 text-slate-600 border-slate-200'
+                }">${lbl}</button>`
+              )
+              .join('')}
+          </div>
         </div>
       </div>
 
@@ -129,8 +256,11 @@ export function renderTransfersTab(container: HTMLElement): void {
                     <td class="p-3">${escapeHtml(t.method || '-')}</td>
                     <td class="p-3 font-semibold text-slate-700">${escapeHtml(t.recipient || '-')}</td>
                     <td class="p-3 text-slate-600 max-w-xs">${escapeHtml(t.purpose || '-')}</td>
-                    <td class="p-3 text-center">
-                      <button data-trf-delete="${escapeHtml(t.id)}" class="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold cursor-pointer">
+                    <td class="p-3 text-center whitespace-nowrap space-x-1 space-x-reverse">
+                      <button data-trf-edit="${escapeHtml(t.id)}" class="px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold cursor-pointer" title="تعديل">
+                        <i class="fa-solid fa-pen-to-square"></i>
+                      </button>
+                      <button data-trf-delete="${escapeHtml(t.id)}" class="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold cursor-pointer" title="حذف">
                         <i class="fa-solid fa-trash"></i>
                       </button>
                     </td>
@@ -147,14 +277,28 @@ export function renderTransfersTab(container: HTMLElement): void {
   container.querySelectorAll<HTMLButtonElement>('[data-trf-method]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.methodFilter = btn.dataset.trfMethod || 'الكل';
-      renderTransfersTab(container);
+      renderTransfersTab(container, outflows, openingBalance);
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-trf-rec]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.recipientFilter = btn.dataset.trfRec || 'الكل';
+      renderTransfersTab(container, outflows, openingBalance);
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-trf-date]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.datePreset = (btn.dataset.trfDate as DatePreset) || 'all';
+      renderTransfersTab(container, outflows, openingBalance);
     });
   });
 
   const searchEl = container.querySelector<HTMLInputElement>('#transfersSearchInput');
   searchEl?.addEventListener('input', () => {
     state.search = searchEl.value.trim();
-    renderTransfersTab(container);
+    renderTransfersTab(container, outflows, openingBalance);
     const nextInput = container.querySelector<HTMLInputElement>('#transfersSearchInput');
     if (nextInput) {
       nextInput.focus();
@@ -178,10 +322,22 @@ export function renderTransfersTab(container: HTMLElement): void {
       });
       showToast(res.message, 'success');
       await loadTransfersData();
-      renderTransfersTab(container);
+      renderTransfersTab(container, outflows, openingBalance);
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'فشل الاستيراد', 'error');
     }
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-trf-edit]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const trf = state.all.find((t) => t.id === btn.dataset.trfEdit);
+      if (trf) {
+        openEditTransferModal(trf, async () => {
+          await loadTransfersData();
+          renderTransfersTab(container, outflows, openingBalance);
+        });
+      }
+    });
   });
 
   container.querySelectorAll<HTMLButtonElement>('[data-trf-delete]').forEach((btn) => {
@@ -192,7 +348,7 @@ export function renderTransfersTab(container: HTMLElement): void {
       if (error) showToast('فشل الحذف', 'error');
       else showToast('تم حذف التحويل', 'success');
       await loadTransfersData();
-      renderTransfersTab(container);
+      renderTransfersTab(container, outflows, openingBalance);
     });
   });
 

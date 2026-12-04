@@ -1,16 +1,119 @@
 @import "tailwindcss";
 
 @layer base {
+  :root {
+    --surface-bg: #f4f7fb;
+    --card-bg: #ffffff;
+    --card-border: #e2e8f0;
+    --text-main: #0f172a;
+    --text-muted: #64748b;
+  }
+
+  html.dark {
+    --surface-bg: #070d17;
+    --card-bg: #0f172a;
+    --card-border: #1e293b;
+    --text-main: #f1f5f9;
+    --text-muted: #94a3b8;
+  }
+
   body {
     font-family: 'Cairo', system-ui, -apple-system, sans-serif;
+    background-color: var(--surface-bg);
+    color: var(--text-main);
+    transition: background-color 0.2s ease, color 0.2s ease;
   }
 }
 
-.tab-btn {
-  transition: all 0.2s ease;
+/* Smooth Dark Mode Adaptation for existing Utility Surfaces */
+html.dark .bg-white {
+  background-color: #0f172a !important;
+  color: #f1f5f9;
+}
+html.dark .bg-slate-50,
+html.dark .bg-slate-100 {
+  background-color: #162033 !important;
+}
+html.dark .border-slate-200,
+html.dark .border-slate-300,
+html.dark .divide-slate-100 > :not(:last-child) {
+  border-color: #1e293b !important;
+}
+html.dark .text-slate-900,
+html.dark .text-slate-800 {
+  color: #f8fafc !important;
+}
+html.dark .text-slate-700,
+html.dark .text-slate-600 {
+  color: #cbd5e1 !important;
+}
+html.dark .text-slate-500,
+html.dark .text-slate-400 {
+  color: #94a3b8 !important;
+}
+html.dark input,
+html.dark select,
+html.dark textarea {
+  background-color: #0b1220 !important;
+  color: #f8fafc !important;
+  border-color: #334155 !important;
+}
+html.dark tr:hover {
+  background-color: rgba(30, 41, 59, 0.55) !important;
+}
+
+/* Navigation & Executive Cards */
+.nav-pill {
+  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
   cursor: pointer;
 }
-.tab-btn.active {
-  background-color: #047857;
-  color: #ffffff;
+.nav-pill.active {
+  background: linear-gradient(135deg, #059669 0%, #047857 100%);
+  color: #ffffff !important;
+  box-shadow: 0 6px 18px -4px rgba(5, 150, 105, 0.45);
+}
+
+.kpi-card {
+  position: relative;
+  overflow: hidden;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+.kpi-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 12px 24px -10px rgba(15, 23, 42, 0.14);
+}
+
+.glass-header {
+  background: linear-gradient(90deg, rgba(11, 23, 38, 0.96) 0%, rgba(15, 23, 42, 0.96) 60%, rgba(6, 78, 59, 0.92) 100%);
+  backdrop-filter: blur(14px);
+}
+
+/* Custom sleek scrollbar */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.6);
+}
+
+@keyframes fadeInSlide {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-fade-in {
+  animation: fadeInSlide 0.22s ease-out;
 }

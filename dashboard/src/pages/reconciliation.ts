@@ -1,4 +1,4 @@
-import { currentMonthYm, escapeHtml, formatMoney, showToast } from '../lib/utils';
+import { currentMonthYm, downloadCsv, escapeHtml, formatMoney, showToast } from '../lib/utils';
 import { workerFetch } from '../lib/workerApi';
 
 interface RecRow {
@@ -70,10 +70,10 @@ function draw(container: HTMLElement): void {
   });
 
   container.innerHTML = `
-    <div class="space-y-5">
+    <div class="space-y-5 animate-fade-in">
       <div class="bg-white rounded-2xl p-5 shadow-sm border border-slate-200 flex flex-wrap justify-between items-center gap-3">
         <div>
-          <h2 class="font-bold text-slate-800 text-base">المطابقة والتسوية الشهرية الديناميكية (مربوط مع Elharamain ERP)</h2>
+          <h2 class="font-extrabold text-slate-900 text-base">⚖️ المطابقة والتسوية الشهرية الديناميكية (مربوط مع Elharamain ERP)</h2>
           <p class="text-xs text-slate-500 mt-0.5">
             الشهر المحدد: <b class="font-mono text-violet-700">${escapeHtml(state.periodYm)}</b>
             ${s?.erpLastSyncAt ? ` | آخر مزامنة ERP: ${new Date(s.erpLastSyncAt).toLocaleString('en-GB', { timeZone: 'Africa/Cairo' })}` : ''}
@@ -87,7 +87,10 @@ function draw(container: HTMLElement): void {
             <i class="fa-solid fa-cloud-arrow-down"></i> مزامنة ERP
           </button>
           <button id="btnSnapshotErp" class="bg-amber-50 hover:bg-amber-100 text-amber-800 px-3.5 py-2 rounded-xl text-xs font-bold border border-amber-300 cursor-pointer">
-            <i class="fa-solid fa-lock"></i> تثبيت أول المدة (${escapeHtml(state.periodYm)})
+            <i class="fa-solid fa-lock"></i> تثبيت أول المدة
+          </button>
+          <button id="btnExportRecCsv" class="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer">
+            <i class="fa-solid fa-file-csv"></i> تصدير شيت
           </button>
         </div>
       </div>
@@ -95,31 +98,31 @@ function draw(container: HTMLElement): void {
       ${state.error ? `<div class="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold">❌ ${escapeHtml(state.error)}</div>` : ''}
 
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+        <div class="kpi-card bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <p class="text-xs font-bold text-slate-500">مديونية أول المدة (ERP)</p>
-          <p class="text-xl font-extrabold text-slate-800 mt-1 font-mono">${formatMoney(s?.totalOpeningDebt)}</p>
+          <p class="text-xl font-black text-slate-800 mt-1 font-mono">${formatMoney(s?.totalOpeningDebt)}</p>
         </div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+        <div class="kpi-card bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <p class="text-xs font-bold text-slate-500">(+) طلبيات الشهر</p>
-          <p class="text-xl font-extrabold text-indigo-700 mt-1 font-mono">${formatMoney(s?.totalOrders)}</p>
+          <p class="text-xl font-black text-indigo-700 mt-1 font-mono">${formatMoney(s?.totalOrders)}</p>
         </div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+        <div class="kpi-card bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <p class="text-xs font-bold text-slate-500">(-) تحويلات الشهر</p>
-          <p class="text-xl font-extrabold text-emerald-700 mt-1 font-mono">${formatMoney(s?.totalTransfers)}</p>
+          <p class="text-xl font-black text-emerald-700 mt-1 font-mono">${formatMoney(s?.totalTransfers)}</p>
         </div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+        <div class="kpi-card bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <p class="text-xs font-bold text-slate-500">(=) صافي المديونية المستحقة</p>
-          <p class="text-xl font-extrabold text-rose-600 mt-1 font-mono">${formatMoney(s?.totalNetDebt)}</p>
+          <p class="text-xl font-black text-rose-600 mt-1 font-mono">${formatMoney(s?.totalNetDebt)}</p>
         </div>
       </div>
 
       <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap justify-between items-center gap-3">
         <div class="flex flex-wrap gap-1.5 text-xs font-bold">
           ${[
-            ['all', 'الكل'],
-            ['debt', '🔴 مدين'],
-            ['settled', '🟢 مسدد'],
-            ['credit', '🔵 رصيد مقدم'],
+            ['all', `الكل (${state.payload?.rows?.length || 0})`],
+            ['debt', `🔴 مدين (${s?.debtorsCount || 0})`],
+            ['settled', `🟢 مسدد (${s?.settledCount || 0})`],
+            ['credit', `🔵 رصيد مقدم (${s?.creditCount || 0})`],
           ]
             .map(
               ([k, label]) => `
@@ -188,7 +191,7 @@ function draw(container: HTMLElement): void {
   container.querySelector('#btnSyncErpRec')?.addEventListener('click', async () => {
     try {
       await workerFetch('/api/erp/sync', { method: 'POST' });
-      showToast('تمت مزامنة Elharamain ERP بنجاح', 'success');
+      showToast('تمت مزامنة Elharamain ERP بنجاح ✅', 'success');
       await renderReconciliationTab(container, true);
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'فشل مزامنة ERP', 'error');
@@ -202,11 +205,30 @@ function draw(container: HTMLElement): void {
         method: 'POST',
         body: JSON.stringify({ period: state.periodYm }),
       });
-      showToast(`تم تثبيت أرصدة ${res.customersCount} عميل لشهر ${state.periodYm}`, 'success');
+      showToast(`تم تثبيت أرصدة ${res.customersCount} عميل لشهر ${state.periodYm} ✅`, 'success');
       await renderReconciliationTab(container, true);
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'فشل التثبيت', 'error');
     }
+  });
+
+  container.querySelector('#btnExportRecCsv')?.addEventListener('click', () => {
+    if (!rows.length) return showToast('لا توجد صفوف للتصدير', 'error');
+    downloadCsv(
+      `reconciliation-${state.periodYm}.csv`,
+      ['العميل', 'الهاتف', 'أول المدة', 'طلبيات الشهر', 'تحويلات الشهر', 'صافي المتوقع', 'رصيد ERP', 'الحالة'],
+      rows.map((r) => [
+        r.name,
+        r.phone || '-',
+        r.openingBalance,
+        r.ordersTotal,
+        r.transfersTotal,
+        r.netBalance,
+        r.erpCurrentBalance ?? '-',
+        r.status,
+      ])
+    );
+    showToast('تم تصدير تقرير التسوية ✅', 'success');
   });
 
   container.querySelectorAll<HTMLButtonElement>('[data-rec-stat]').forEach((btn) => {

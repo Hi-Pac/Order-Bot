@@ -24,6 +24,8 @@ interface AuditReport {
 
 const state = {
   subTab: 'orders' as 'orders' | 'transfers' | 'receipts',
+  statusFilter: 'all',
+  search: '',
   from: '2026-11-01',
   to: '',
   report: null as AuditReport | null,
@@ -31,6 +33,10 @@ const state = {
   loading: false,
   error: '',
 };
+
+export function getReceiptAuditsCache(): ReceiptAuditRecord[] {
+  return state.receiptAudits;
+}
 
 export async function loadReceiptAuditsData(): Promise<ReceiptAuditRecord[]> {
   const { data, error } = await getSupabase()
@@ -70,20 +76,31 @@ export async function renderAuditTab(container: HTMLElement, reload = false): Pr
 
 function draw(container: HTMLElement): void {
   const w = state.report?.summary?.wallet;
-  const rows = state.subTab === 'orders' ? state.report?.ordersAudit || [] : state.report?.transfersAudit || [];
+  const rawRows = state.subTab === 'orders' ? state.report?.ordersAudit || [] : state.report?.transfersAudit || [];
+  const rows = rawRows.filter((r) => {
+    const st = String(r.auditStatus || '');
+    if (state.statusFilter === 'issues' && st === 'matched') return false;
+    if (state.statusFilter !== 'all' && state.statusFilter !== 'issues' && st !== state.statusFilter) return false;
+    if (state.search) {
+      const q = state.search.toLowerCase();
+      const hay = `${r.customerName || ''} ${r.botId || ''} ${r.erpSerial || ''} ${r.note || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
 
   container.innerHTML = `
-    <div class="space-y-5">
+    <div class="space-y-5 animate-fade-in">
       <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm flex flex-wrap justify-between items-center gap-3">
         <div>
-          <h2 class="font-bold text-slate-900 text-base">رادار التدقيق العابر + تدقيق الإيصالات بـ Gemini Vision</h2>
-          <p class="text-xs text-slate-500">مطابقة آلية بين البوت والـ ERP + فحص صور/PDF الإيصالات سحابياً</p>
+          <h2 class="font-extrabold text-slate-900 text-base">🛡️ رادار التدقيق العابر + تدقيق الإيصالات بـ Gemini Vision</h2>
+          <p class="text-xs text-slate-500">مطابقة آلية بين البوت والـ ERP + فحص صور وPDF الإيصالات سحابياً مع تنبيه Telegram فوري</p>
         </div>
         <div class="flex flex-wrap items-center gap-2 text-xs">
           <input id="auditFromInput" type="date" value="${escapeHtml(state.from)}" class="px-2.5 py-1.5 rounded-xl border border-slate-300 font-mono" />
           <input id="auditToInput" type="date" value="${escapeHtml(state.to)}" class="px-2.5 py-1.5 rounded-xl border border-slate-300 font-mono" />
           <button id="btnRunAudit" class="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-700 text-white font-bold cursor-pointer">
-            <i class="fa-solid fa-radar"></i> تشغيل الفحص
+            <i class="fa-solid fa-magnifying-glass-chart"></i> تشغيل الفحص
           </button>
           <button id="btnSyncAuditStatuses" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer">
             <i class="fa-solid fa-arrows-rotate"></i> مزامنة حالات الطلبيات
@@ -94,37 +111,61 @@ function draw(container: HTMLElement): void {
       ${state.error ? `<div class="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold">❌ ${escapeHtml(state.error)}</div>` : ''}
 
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+        <div class="kpi-card bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <p class="text-xs font-bold text-slate-500">رصيد محفظة المكتب (البوت)</p>
-          <p class="text-xl font-extrabold text-emerald-700 mt-1 font-mono">${formatMoney(w?.botWalletBalance)}</p>
+          <p class="text-xl font-black text-emerald-700 mt-1 font-mono">${formatMoney(w?.botWalletBalance)}</p>
           <p class="text-[11px] text-slate-400">افتتاحي: ${formatMoney(w?.openingBalance)}</p>
         </div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+        <div class="kpi-card bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <p class="text-xs font-bold text-slate-500">آخر رصيد محفظة بالـ ERP</p>
-          <p class="text-xl font-extrabold text-indigo-700 mt-1 font-mono">${w?.erpLatestWalletBal !== null && w?.erpLatestWalletBal !== undefined ? formatMoney(w.erpLatestWalletBal) : '-'}</p>
+          <p class="text-xl font-black text-indigo-700 mt-1 font-mono">${w?.erpLatestWalletBal !== null && w?.erpLatestWalletBal !== undefined ? formatMoney(w.erpLatestWalletBal) : '-'}</p>
         </div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+        <div class="kpi-card bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <p class="text-xs font-bold text-slate-500">تحويلات المصنع (البوت / ERP)</p>
-          <p class="text-sm font-extrabold text-slate-900 mt-1 font-mono">${formatMoney(w?.botFactoryTotal)} / ${formatMoney(w?.erpFactoryTotal)}</p>
+          <p class="text-sm font-black text-slate-900 mt-1 font-mono">${formatMoney(w?.botFactoryTotal)} / ${formatMoney(w?.erpFactoryTotal)}</p>
         </div>
-        <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+        <div class="kpi-card bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <p class="text-xs font-bold text-slate-500">إيصالات مفحوصة بـ Vision</p>
-          <p class="text-xl font-extrabold text-violet-700 mt-1 font-mono">${state.receiptAudits.length}</p>
+          <p class="text-xl font-black text-violet-700 mt-1 font-mono">${state.receiptAudits.length}</p>
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center justify-between gap-2 bg-white p-3 rounded-2xl border border-slate-200">
-        <div class="flex gap-2 text-xs font-bold">
-          <button data-audit-sub="orders" class="px-3.5 py-2 rounded-xl cursor-pointer ${state.subTab === 'orders' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700'}">تدقيق الطلبيات vs ERP</button>
-          <button data-audit-sub="transfers" class="px-3.5 py-2 rounded-xl cursor-pointer ${state.subTab === 'transfers' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700'}">تدقيق التحويلات vs ERP</button>
-          <button data-audit-sub="receipts" class="px-3.5 py-2 rounded-xl cursor-pointer ${state.subTab === 'receipts' ? 'bg-violet-700 text-white' : 'bg-violet-50 text-violet-800'}">👁️ تدقيق الإيصالات (Gemini Vision)</button>
+      <div class="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap gap-2 text-xs font-bold">
+            <button data-audit-sub="orders" class="px-3.5 py-2 rounded-xl cursor-pointer ${state.subTab === 'orders' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700'}">تدقيق الطلبيات vs ERP</button>
+            <button data-audit-sub="transfers" class="px-3.5 py-2 rounded-xl cursor-pointer ${state.subTab === 'transfers' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700'}">تدقيق التحويلات vs ERP</button>
+            <button data-audit-sub="receipts" class="px-3.5 py-2 rounded-xl cursor-pointer ${state.subTab === 'receipts' ? 'bg-violet-700 text-white' : 'bg-violet-50 text-violet-800'}">👁️ تدقيق الإيصالات (Gemini Vision)</button>
+          </div>
+          ${
+            state.subTab === 'receipts'
+              ? `<label class="px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold cursor-pointer">
+                  <i class="fa-solid fa-upload"></i> اختبار فحص صورة/PDF
+                  <input id="visionUploadInput" type="file" accept="image/*,application/pdf" class="hidden" />
+                </label>`
+              : `<input id="auditSearchInput" type="text" value="${escapeHtml(state.search)}" placeholder="بحث بالعميل أو رقم الفاتورة..." class="px-3 py-1.5 rounded-xl border border-slate-300 text-xs w-56" />`
+          }
         </div>
+
         ${
-          state.subTab === 'receipts'
-            ? `<label class="px-3 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold cursor-pointer">
-                <i class="fa-solid fa-upload"></i> اختبار فحص صورة/PDF
-                <input id="visionUploadInput" type="file" accept="image/*,application/pdf" class="hidden" />
-              </label>`
+          state.subTab !== 'receipts'
+            ? `<div class="flex flex-wrap gap-1.5 text-xs font-bold pt-2 border-t border-slate-100">
+                ${[
+                  ['all', 'الكل'],
+                  ['issues', '⚠️ المشاكل والفروقات فقط'],
+                  ['matched', '✅ مطابق'],
+                  ['amount_mismatch', '💰 فرق مبلغ'],
+                  ['missing_in_erp', '❌ ناقص بالـ ERP'],
+                  ['missing_in_bot', 'ℹ️ ناقص بالبوت'],
+                ]
+                  .map(
+                    ([k, lbl]) => `
+                  <button data-audit-filter="${k}" class="px-2.5 py-1 rounded-lg border cursor-pointer ${
+                      state.statusFilter === k ? 'bg-cyan-700 text-white border-cyan-700' : 'bg-slate-50 text-slate-600 border-slate-200'
+                    }">${lbl}</button>`
+                  )
+                  .join('')}
+              </div>`
             : ''
         }
       </div>
@@ -139,8 +180,27 @@ function draw(container: HTMLElement): void {
   container.querySelectorAll<HTMLButtonElement>('[data-audit-sub]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.subTab = (btn.dataset.auditSub as typeof state.subTab) || 'orders';
+      state.statusFilter = 'all';
       draw(container);
     });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-audit-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.statusFilter = btn.dataset.auditFilter || 'all';
+      draw(container);
+    });
+  });
+
+  const sInp = container.querySelector<HTMLInputElement>('#auditSearchInput');
+  sInp?.addEventListener('input', () => {
+    state.search = sInp.value.trim();
+    draw(container);
+    const next = container.querySelector<HTMLInputElement>('#auditSearchInput');
+    if (next) {
+      next.focus();
+      next.setSelectionRange(next.value.length, next.value.length);
+    }
   });
 
   container.querySelector('#btnRunAudit')?.addEventListener('click', () => {
@@ -155,7 +215,7 @@ function draw(container: HTMLElement): void {
         method: 'POST',
         body: JSON.stringify({ from: state.from, to: state.to }),
       });
-      showToast(`تمت مزامنة حالة ${res.updatedCount} طلبية من الـ ERP`, 'success');
+      showToast(`تمت مزامنة حالة ${res.updatedCount} طلبية من الـ ERP ✅`, 'success');
       await renderAuditTab(container, true);
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'فشلت المزامنة', 'error');
@@ -173,7 +233,7 @@ function draw(container: HTMLElement): void {
           method: 'POST',
           body: JSON.stringify({ imageBase64: reader.result, mimeType: file.type || 'image/jpeg' }),
         });
-        showToast('تم فحص الإيصال وحفظه في Supabase Storage بنجاح', 'success');
+        showToast('تم فحص الإيصال وحفظه في Supabase Storage ✅', 'success');
         await loadReceiptAuditsData();
         draw(container);
       } catch (err) {
@@ -204,7 +264,7 @@ function draw(container: HTMLElement): void {
           `/api/receipt-audits/${encodeURIComponent(id)}/apply`,
           { method: 'POST' }
         );
-        showToast(`تم تحديث السجل ${res.updatedRecordId} إلى ${res.appliedAmount} ج.م`, 'success');
+        showToast(`تم تحديث السجل ${res.updatedRecordId} إلى ${res.appliedAmount} ج.م ✅`, 'success');
         await loadReceiptAuditsData();
         draw(container);
       } catch (err) {
@@ -217,7 +277,7 @@ function draw(container: HTMLElement): void {
     btn.addEventListener('click', async () => {
       const id = btn.dataset.resolveReceipt!;
       await getSupabase().from('bot_receipt_audits').update({ resolved: true, resolved_note: 'تمت المراجعة' }).eq('id', id);
-      showToast('تم إغلاق تنبيه الإيصال', 'success');
+      showToast('تم إغلاق تنبيه الإيصال ✅', 'success');
       await loadReceiptAuditsData();
       draw(container);
     });
@@ -249,7 +309,7 @@ function renderCrossAuditTable(rows: Array<Record<string, unknown>>): string {
       <tbody class="divide-y divide-slate-100">
         ${
           rows.length === 0
-            ? '<tr><td colspan="7" class="p-8 text-center text-slate-400 font-bold">لا توجد نتائج للفترة المحددة</td></tr>'
+            ? '<tr><td colspan="7" class="p-8 text-center text-slate-400 font-bold">لا توجد نتائج مطابقة للفلتر</td></tr>'
             : rows
                 .slice(0, 300)
                 .map(

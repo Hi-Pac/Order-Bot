@@ -125,6 +125,7 @@ export interface BotSettingsRecord {
   enable_schedule: boolean;
   work_start_time: string;
   work_end_time: string;
+  off_days?: number[];
   office_wallet_opening_balance: number;
   distributor_groups: Array<{ distributor: string; subCustomers: string[] }>;
 }
