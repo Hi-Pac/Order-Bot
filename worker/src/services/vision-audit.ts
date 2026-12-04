@@ -1,4 +1,5 @@
 import { env, isGeminiConfigured } from '../config/env';
+import { sendReceiptAuditTelegramAlert } from '../lib/notifier';
 import { db } from '../repositories/db';
 import { BotReceiptAudit, ReceiptVisionResult } from '../types/models';
 
@@ -170,7 +171,7 @@ export async function runVisionAuditPipeline(params: {
   const existingRef = vision.referenceNumber ? await db.findReceiptAuditByRef(vision.referenceNumber) : null;
   const comparison = compareReceiptWithText(vision, params.textData || {}, existingRef);
 
-  return db.saveReceiptAudit({
+  const savedAudit = await db.saveReceiptAudit({
     whatsapp_msg_id: params.msgId || null,
     linked_record_id: params.linkedRecordId || '',
     linked_record_type: params.linkedRecordType || 'manual_test',
@@ -185,6 +186,13 @@ export async function runVisionAuditPipeline(params: {
     audit_status: comparison.auditStatus,
     issues: comparison.issues,
   });
+
+  // Immediately alert admin privately on Telegram if receipt has mismatch / duplicate / bare image
+  if (savedAudit.audit_status !== 'matched' && savedAudit.audit_status !== 'not_receipt') {
+    void sendReceiptAuditTelegramAlert(savedAudit);
+  }
+
+  return savedAudit;
 }
 
 export async function applyReceiptAuditAmount(auditId: string): Promise<{

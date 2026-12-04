@@ -1,4 +1,5 @@
 import { logger } from '../lib/logger';
+import { sendAiReviewOrderTelegramAlert } from '../lib/notifier';
 import { parseOrderWithAiFallback } from '../parsers/ai-fallback';
 import {
   isOrderPart1,
@@ -377,6 +378,9 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
         { id: saved.id, confidence: aiResult.confidence, needsReview: aiResult.needsReview },
         'Order extracted via Gemini Flash AI Fallback'
       );
+      if (saved.needs_review) {
+        void sendAiReviewOrderTelegramAlert(saved);
+      }
       if (ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(saved));
     }
   }
