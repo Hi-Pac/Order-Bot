@@ -32,10 +32,10 @@ if command -v docker >/dev/null 2>&1; then
   fi
 fi
 
-# 2. Ensure Node.js 20+ & PM2 are installed
-if ! command -v node >/dev/null 2>&1 || [ "$(node -v | sed 's/v//' | cut -d. -f1)" -lt 20 ]; then
-  echo "📦 Installing Node.js 20 LTS..."
-  curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+# 2. Ensure Node.js 22+ & PM2 are installed
+if ! command -v node >/dev/null 2>&1 || [ "$(node -v | sed 's/v//' | cut -d. -f1)" -lt 22 ]; then
+  echo "📦 Installing Node.js 22 LTS..."
+  curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
   sudo apt-get install -y nodejs
 fi
 
