@@ -3,6 +3,11 @@ import { getSettings } from '../lib/supabase';
 import { normalizeArabicName, round2, toCairoYMD } from '../parsers/normalize';
 import { db } from '../repositories/db';
 import {
+  discoverDistributorSuggestions,
+  findDistributorForCustomer,
+  isDistributorCustomer,
+} from './distributors';
+import {
   AuditResolutionEntry,
   BotOrder,
   BotOutflow,
@@ -28,29 +33,6 @@ function addDaysYMD(ymd: string, delta: number): string {
   if (Number.isNaN(d.getTime())) return ymd;
   d.setUTCDate(d.getUTCDate() + delta);
   return d.toISOString().slice(0, 10);
-}
-
-function findDistributorForCustomer(
-  rawName: string,
-  distributorGroups: DistributorGroup[]
-): { distributor: string; distNorm: string } | null {
-  const norm = normalizeArabicName(rawName);
-  if (!norm) return null;
-  for (const grp of distributorGroups) {
-    const distNorm = normalizeArabicName(grp.distributor);
-    if (norm === distNorm) continue;
-    const hit = (grp.subCustomers || []).some((sc) => {
-      const scNorm = normalizeArabicName(sc);
-      return Boolean(scNorm && (norm === scNorm || norm.includes(scNorm) || scNorm.includes(norm)));
-    });
-    if (hit) return { distributor: grp.distributor, distNorm };
-  }
-  return null;
-}
-
-function isDistributorCustomer(rawName: string, distNorm: string): boolean {
-  const norm = normalizeArabicName(rawName);
-  return Boolean(norm && (norm === distNorm || norm.includes(distNorm) || distNorm.includes(norm)));
 }
 
 export function isOfficeWalletTransfer(t: Pick<BotTransfer, 'recipient' | 'account_type'>): boolean {
@@ -275,6 +257,9 @@ export function computeCrossAudit(input: CrossAuditInput) {
     if (bo.looksCancelled) notes.push('⚠️ الاسم/النص يحتوي على كلمة "لاغي"');
 
     const erpSerial = best.serial || best.id;
+    const erpIsKnownDistributor = (input.distributorGroups || []).some((g) =>
+      isDistributorCustomer(best.cMeta.name, g.distributor)
+    );
     return attachResolution(
       {
         auditStatus,
@@ -283,6 +268,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
         botCustomerRaw: bo.customer_name,
         erpCustomerName: best.cMeta.name,
         erpCustomerId: best.cMeta.erpId,
+        erpIsKnownDistributor,
         botId: bo.id,
         botDate: bo.message_date,
         botAmount: botAmt,
@@ -336,8 +322,8 @@ export function computeCrossAudit(input: CrossAuditInput) {
       .filter(
         (inv) =>
           !usedErpInvIds.has(inv.id) &&
-          isDistributorCustomer(inv.cMeta.name, distInfo.distNorm) &&
-          daysDiff(bo.ymd, inv.ymd) <= 2 &&
+          isDistributorCustomer(inv.cMeta.name, distInfo.distributor) &&
+          daysDiff(bo.ymd, inv.ymd) <= 3 &&
           Math.abs((Number(inv.net_amount) || 0) - botAmt) <= AMOUNT_TOLERANCE
       )
       .sort((a, b) => daysDiff(bo.ymd, a.ymd) - daysDiff(bo.ymd, b.ymd));
@@ -441,9 +427,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
   for (const inv of erpInvoicesPool) {
     if (inv.ymd < from || inv.ymd > to || usedErpInvIds.has(inv.id)) continue;
     const erpDeliv = (inv.delivery_status || 'delivered') === 'in_progress' ? 'قيد التشغيل' : 'تم التسليم';
-    const isDist = input.distributorGroups.some((g) =>
-      isDistributorCustomer(inv.cMeta.name, normalizeArabicName(g.distributor))
-    );
+    const isDist = input.distributorGroups.some((g) => isDistributorCustomer(inv.cMeta.name, g.distributor));
     const erpSerial = inv.serial || inv.id;
     ordersAuditRows.push(
       attachResolution(
@@ -542,6 +526,9 @@ export function computeCrossAudit(input: CrossAuditInput) {
     if (opts.viaDistributor) notes.push(`مطابق عبر الموزع (${opts.viaDistributor})`);
 
     const erpId = best.invoice_serial || best.id.slice(0, 8);
+    const erpIsKnownDistributor = (input.distributorGroups || []).some((g) =>
+      isDistributorCustomer(best.cMeta.name, g.distributor)
+    );
     return attachResolution(
       {
         auditStatus,
@@ -550,6 +537,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
         botCustomerRaw: bt.customer_name,
         erpCustomerName: best.cMeta.name,
         erpCustomerId: best.cMeta.erpId,
+        erpIsKnownDistributor,
         botId: bt.id,
         botDate: bt.message_date,
         botAmount: botAmt,
@@ -704,8 +692,8 @@ export function computeCrossAudit(input: CrossAuditInput) {
       .filter(
         (col) =>
           !usedColIds.has(col.id) &&
-          isDistributorCustomer(col.cMeta.name, distInfo.distNorm) &&
-          daysDiff(bt.ymd, col.ymd) <= 2 &&
+          isDistributorCustomer(col.cMeta.name, distInfo.distributor) &&
+          daysDiff(bt.ymd, col.ymd) <= 3 &&
           Math.abs((Number(col.amount) || 0) - botAmt) <= AMOUNT_TOLERANCE
       )
       .sort((a, b) => daysDiff(bt.ymd, a.ymd) - daysDiff(bt.ymd, b.ymd));
@@ -1057,6 +1045,16 @@ export function computeCrossAudit(input: CrossAuditInput) {
       return acc;
     }, {});
 
+  const distributorSuggestions = discoverDistributorSuggestions({
+    suggestedRows: [
+      ...ordersAuditRows.filter((r) => r.auditStatus === 'suggested_match'),
+      ...transfersAuditRows.filter((r) => r.auditStatus === 'suggested_match'),
+    ],
+    distributorGroups: input.distributorGroups || [],
+    erpCustomers,
+    erpInvoices: input.erpCache.recent_invoices || [],
+  });
+
   return {
     range: { from, to },
     includeCashCollections: includeCash,
@@ -1089,6 +1087,8 @@ export function computeCrossAudit(input: CrossAuditInput) {
     ordersAudit: ordersAuditRows,
     transfersAudit: transfersAuditRows,
     outflowsAudit: outflowsAuditRows,
+    distributorSuggestions,
+    distributorGroups: input.distributorGroups || [],
     aliasesCount: Object.keys(aliases).length,
     resolutionsCount: Object.keys(resolutions).length,
   };

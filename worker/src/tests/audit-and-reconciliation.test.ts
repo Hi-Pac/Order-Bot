@@ -2,6 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { computeErpWalletRunningBalances } from '../lib/erp-client';
 import { computeCrossAudit } from '../services/audit-engine';
+import {
+  discoverDistributorSuggestions,
+  findDistributorForCustomer,
+  isDistributorCustomer,
+  mergeDistributorSubCustomers,
+} from '../services/distributors';
 import { computeReconciliation, normalizePeriodYm } from '../services/reconciliation';
 import { compareReceiptWithText } from '../services/vision-audit';
 import { BotOrder, BotOutflow, BotTransfer, ErpSyncCache } from '../types/models';
@@ -306,4 +312,66 @@ test('Vision Receipt Audit catches full channel mismatch and direction conflict'
   assert.equal(res.auditStatus, 'mismatch');
   assert.ok(res.issues.some((i) => i.includes('اختلاف الحساب المستلم')));
   assert.ok(res.issues.some((i) => i.includes('اتجاه الإيصال')));
+});
+
+test('Distributors: prevents generic first-name cross-contamination (Hilmy vs El-Nimr), rolls up Reconciliation, and auto-discovers new distributors', () => {
+  const groups = [
+    { distributor: 'احمد عادل النمر', subCustomers: ['وليد هندي', 'محمود صبري'] },
+    { distributor: 'حلمي', subCustomers: ['م/ احمد عبدالعزيز', 'مجدي بشير', 'م/ محمود'] },
+  ];
+
+  // Single-word "م/ محمود" must match Hilmy, NOT El-Nimr's "محمود صبري"!
+  assert.equal(findDistributorForCustomer('م/ محمود', groups)?.distributor, 'حلمي');
+  // "محمود رضا" and "محمود البقري" must NOT falsely match Hilmy's single-word "م/ محمود"!
+  assert.equal(findDistributorForCustomer('م/ محمود رضا', groups), null);
+  assert.equal(findDistributorForCustomer('محمود البقري', groups), null);
+  // Single-word distributor "حلمي" must NOT match "مصطفى حلمي"!
+  assert.equal(isDistributorCustomer('مصطفى حلمي', 'حلمي'), false);
+  assert.equal(isDistributorCustomer('حلمي', 'حلمي'), true);
+
+  // Reconciliation rolls sub-customer orders cleanly into parent Distributor account!
+  const rec = computeReconciliation({
+    periodYm: '2026-12',
+    orders: [
+      baseOrder({ id: 'O1', message_ts: '2026-12-02T10:00:00+02:00', customer_name: 'م/ محمود', collection_amount: 42780 }),
+      baseOrder({ id: 'O2', message_ts: '2026-12-03T10:00:00+02:00', customer_name: 'م/ احمد عبدالعزيز', collection_amount: 10000 }),
+    ],
+    transfers: [
+      baseTransfer({ id: 'T1', message_ts: '2026-12-03T12:00:00+02:00', customer_name: 'حلمي', amount: 50000 }),
+    ],
+    erpCustomers: [{ id: 'd_hilmy', name: 'حلمي', phone: '01007994631', current_balance: 2780 }],
+    openingBalances: { d_hilmy: { id: 'd_hilmy', name: 'حلمي', phone: '01007994631', openingBalance: 0 } },
+    lockedAt: '2026-12-01T00:00:00Z',
+    erpLastSyncAt: '2026-12-04T00:00:00Z',
+    useOpeningSnapshot: true,
+    distributorGroups: groups,
+  });
+
+  assert.equal(rec.rows.length, 1);
+  assert.equal(rec.rows[0].name, 'حلمي');
+  assert.equal(rec.rows[0].isDistributor, true);
+  assert.equal(rec.rows[0].ordersTotal, 52780);
+  assert.equal(rec.rows[0].transfersTotal, 50000);
+  assert.equal(rec.rows[0].netBalance, 2780);
+  assert.equal(rec.rows[0].subCustomersRolledUp?.length, 2);
+
+  // Auto-Discovery detects a brand-new distributor matching >= 2 distinct non-ERP WhatsApp names
+  const suggestions = discoverDistributorSuggestions({
+    suggestedRows: [
+      { erpCustomerId: 'e_new', erpCustomerName: 'شركة الموزع الجديد', botCustomerRaw: 'م/ كريم فؤاد', botAmount: 15000, ymd: '2026-12-01', isResolved: false },
+      { erpCustomerId: 'e_new', erpCustomerName: 'شركة الموزع الجديد', botCustomerRaw: 'ا/ سامي نجيب', botAmount: 22000, ymd: '2026-12-02', isResolved: false },
+    ],
+    distributorGroups: groups,
+    erpCustomers: [{ id: 'e_new', name: 'شركة الموزع الجديد', current_balance: 0 }],
+    erpInvoices: [],
+  });
+
+  assert.equal(suggestions.length, 1);
+  assert.equal(suggestions[0].kind, 'new_distributor');
+  assert.equal(suggestions[0].erpCustomerName, 'شركة الموزع الجديد');
+  assert.equal(suggestions[0].suggestedSubCustomers.length, 2);
+
+  const merged = mergeDistributorSubCustomers(groups, 'حلمي', ['م/ مجدي بشير', 'م/ حسام جديد']);
+  const hilmyGroup = merged.find((g) => g.distributor === 'حلمي');
+  assert.ok(hilmyGroup?.subCustomers.includes('م/ حسام جديد'));
 });

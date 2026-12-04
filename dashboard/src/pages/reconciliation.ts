@@ -12,6 +12,8 @@ interface RecRow {
   netBalance: number;
   erpCurrentBalance: number | null;
   status: string;
+  isDistributor?: boolean;
+  subCustomersRolledUp?: string[];
 }
 
 interface RecPayload {
@@ -161,8 +163,16 @@ function draw(container: HTMLElement): void {
                           (r) => `
                   <tr class="hover:bg-slate-50/80">
                     <td class="p-3">
-                      <div class="font-bold text-slate-900">${escapeHtml(r.name)}</div>
+                      <div class="font-bold text-slate-900 flex items-center gap-1.5">
+                        <span>${escapeHtml(r.name)}</span>
+                        ${r.isDistributor ? '<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-bold">🏢 موزع</span>' : ''}
+                      </div>
                       <div class="text-[11px] font-mono text-slate-500">${escapeHtml(r.phone || '-')}</div>
+                      ${
+                        r.subCustomersRolledUp && r.subCustomersRolledUp.length > 0
+                          ? `<div class="text-[10px] text-indigo-700 font-semibold mt-0.5">يشمل عملاءه: ${escapeHtml(r.subCustomersRolledUp.join('، '))}</div>`
+                          : ''
+                      }
                     </td>
                     <td class="p-3 font-mono">${formatMoney(r.openingBalance)}</td>
                     <td class="p-3 font-mono text-indigo-700">${formatMoney(r.ordersTotal)} (${r.ordersCount})</td>

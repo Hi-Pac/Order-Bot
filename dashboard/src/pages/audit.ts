@@ -11,6 +11,7 @@ interface AuditRow extends Record<string, unknown> {
   botCustomerRaw?: string;
   erpCustomerName?: string;
   erpCustomerId?: string | null;
+  erpIsKnownDistributor?: boolean;
   botId?: string;
   botDate?: string;
   botAmount?: number | null;
@@ -30,12 +31,30 @@ interface AuditRow extends Record<string, unknown> {
   resolvedNote?: string;
 }
 
+interface DistributorSuggestion {
+  kind: 'new_sub_customer' | 'new_distributor';
+  erpCustomerId: string | null;
+  erpCustomerName: string;
+  suggestedSubCustomers: Array<{
+    botName: string;
+    hitsCount: number;
+    sampleAmount: number;
+    sampleDate: string;
+    hasOwnErpAccount: boolean;
+  }>;
+  totalHits: number;
+  confidence: 'high' | 'medium';
+  reason: string;
+}
+
 interface AuditReport {
   range: { from: string; to: string };
   includeCashCollections?: boolean;
   erpLastSyncAt?: string | null;
   aliasesCount?: number;
   resolutionsCount?: number;
+  distributorSuggestions?: DistributorSuggestion[];
+  distributorGroups?: Array<{ distributor: string; subCustomers: string[] }>;
   summary: {
     orders: Record<string, number>;
     transfers: Record<string, number>;
@@ -271,6 +290,54 @@ function draw(container: HTMLElement): void {
 
       ${state.loading ? `<div class="p-4 rounded-2xl bg-indigo-50 border border-indigo-200 text-indigo-800 text-xs font-bold flex items-center gap-2"><i class="fa-solid fa-spinner animate-spin"></i> جاري تشغيل محرك التدقيق العابر ومطابقة السجلات...</div>` : ''}
       ${state.error ? `<div class="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold">❌ ${escapeHtml(state.error)}</div>` : ''}
+
+      <!-- Auto-Discovered Distributors & New Sub-Customers Smart Banner -->
+      ${
+        (state.report?.distributorSuggestions || []).length > 0
+          ? `<div class="bg-gradient-to-l from-indigo-50 via-violet-50 to-white rounded-2xl p-4 border border-indigo-200 shadow-sm space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 class="font-extrabold text-indigo-950 text-sm">🌟 الاكتشاف التلقائي للموزعين والعملاء الفرعيين (${state.report!.distributorSuggestions!.length})</h3>
+                  <p class="text-[11px] text-slate-600">رصد البوت عملاء بالـ ERP تتطابق فواتيرهم مع أكثر من اسم عميل مختلف على الواتساب — اضغط اعتماد لضمّهم تلقائياً في التدقيق والتسوية الشهرية</p>
+                </div>
+                <span class="text-[11px] font-bold px-2.5 py-1 rounded-full bg-indigo-100 text-indigo-800">الموزعون الحاليون: ${(state.report?.distributorGroups || []).map((g) => escapeHtml(g.distributor)).join(' • ') || '-'}</span>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                ${state.report!.distributorSuggestions!
+                  .slice(0, 6)
+                  .map(
+                    (sug, sIdx) => `
+                  <div class="bg-white rounded-xl p-3 border ${sug.kind === 'new_sub_customer' ? 'border-emerald-200' : 'border-violet-200'} space-y-2">
+                    <div class="flex items-start justify-between gap-2">
+                      <div>
+                        <span class="text-[10px] font-bold px-2 py-0.5 rounded-full ${sug.kind === 'new_sub_customer' ? 'bg-emerald-100 text-emerald-800' : 'bg-violet-100 text-violet-800'}">
+                          ${sug.kind === 'new_sub_customer' ? '🏢 عميل فرعي جديد لموزع مسجل' : '🌟 مرشّح كموزع جديد'}
+                        </span>
+                        <div class="font-extrabold text-slate-900 text-sm mt-1">${escapeHtml(sug.erpCustomerName)}</div>
+                        <div class="text-[11px] text-slate-500">${escapeHtml(sug.reason)}</div>
+                      </div>
+                      <button data-approve-dist="${sIdx}" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold cursor-pointer whitespace-nowrap">
+                        ✓ اعتماد الكل
+                      </button>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5 pt-1">
+                      ${sug.suggestedSubCustomers
+                        .map(
+                          (sub, subIdx) => `
+                        <button data-approve-one-sub="${sIdx}:${subIdx}" class="px-2 py-1 rounded-lg border border-slate-200 hover:border-indigo-400 bg-slate-50 text-[11px] font-bold text-slate-700 cursor-pointer flex items-center gap-1" title="اضغط لضمّ هذا العميل فقط للموزع ${escapeHtml(sug.erpCustomerName)}">
+                          <span>+ ${escapeHtml(sub.botName)}</span>
+                          <span class="font-mono text-[10px] text-indigo-600">(${formatMoney(sub.sampleAmount)})</span>
+                        </button>`
+                        )
+                        .join('')}
+                    </div>
+                  </div>`
+                  )
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
 
       <!-- 4 Apples-to-Apples Executive KPI Cards -->
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -623,6 +690,71 @@ function bindEvents(container: HTMLElement, displayRows: AuditRow[]): void {
     });
   });
 
+  // Row Action: Add sub-customer directly to a Distributor (existing or new!)
+  container.querySelectorAll<HTMLButtonElement>('[data-add-to-dist]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const idx = Number(btn.dataset.addToDist);
+      const r = displayRows[idx];
+      if (!r || !r.botCustomerRaw || !r.erpCustomerName) return;
+      if (!confirm(`ضمّ العميل "${r.botCustomerRaw}" كعميل فرعي تابع للموزع "${r.erpCustomerName}" (في التدقيق والتسوية الشهرية)؟`)) return;
+      try {
+        await workerFetch('/api/distributors/upsert', {
+          method: 'POST',
+          body: JSON.stringify({
+            distributor: r.erpCustomerName,
+            subCustomers: [r.botCustomerRaw],
+          }),
+        });
+        showToast(`تم ضمّ "${r.botCustomerRaw}" إلى الموزع "${r.erpCustomerName}" بنجاح ✅`, 'success');
+        await renderAuditTab(container, true);
+      } catch (e) {
+        showToast(e instanceof Error ? e.message : 'فشل الحفظ', 'error');
+      }
+    });
+  });
+
+  // Auto-Discovery Banner: Approve all suggested sub-customers for a Distributor
+  container.querySelectorAll<HTMLButtonElement>('[data-approve-dist]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const sIdx = Number(btn.dataset.approveDist);
+      const sug = state.report?.distributorSuggestions?.[sIdx];
+      if (!sug) return;
+      const names = sug.suggestedSubCustomers.map((s) => s.botName);
+      if (!confirm(`اعتماد "${sug.erpCustomerName}" كموزع وضمّ (${names.join('، ')}) كعملاء فرعيين له؟`)) return;
+      try {
+        await workerFetch('/api/distributors/upsert', {
+          method: 'POST',
+          body: JSON.stringify({ distributor: sug.erpCustomerName, subCustomers: names }),
+        });
+        showToast(`تم اعتماد الموزع "${sug.erpCustomerName}" وضمّ ${names.length} عميل فرعي ✅`, 'success');
+        await renderAuditTab(container, true);
+      } catch (e) {
+        showToast(e instanceof Error ? e.message : 'فشل الاعتماد', 'error');
+      }
+    });
+  });
+
+  // Auto-Discovery Banner: Approve a single sub-customer pill
+  container.querySelectorAll<HTMLButtonElement>('[data-approve-one-sub]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const [sIdxStr, subIdxStr] = (btn.dataset.approveOneSub || '').split(':');
+      const sug = state.report?.distributorSuggestions?.[Number(sIdxStr)];
+      const sub = sug?.suggestedSubCustomers?.[Number(subIdxStr)];
+      if (!sug || !sub) return;
+      if (!confirm(`ضمّ "${sub.botName}" كعميل فرعي تحت الموزع "${sug.erpCustomerName}"؟`)) return;
+      try {
+        await workerFetch('/api/distributors/upsert', {
+          method: 'POST',
+          body: JSON.stringify({ distributor: sug.erpCustomerName, subCustomers: [sub.botName] }),
+        });
+        showToast(`تم ضمّ "${sub.botName}" للموزع "${sug.erpCustomerName}" ✅`, 'success');
+        await renderAuditTab(container, true);
+      } catch (e) {
+        showToast(e instanceof Error ? e.message : 'فشل الضمّ', 'error');
+      }
+    });
+  });
+
   // Row Action: Resolve / Reopen audit finding
   container.querySelectorAll<HTMLButtonElement>('[data-toggle-resolve]').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -780,7 +912,8 @@ function renderCrossAuditTable(rows: AuditRow[]): string {
                     <button data-row-inspect="${idx}" class="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer" title="عرض التفاصيل ونص الرسالة">👁️</button>
                     ${canApplyAmount ? `<button data-apply-erp-order="${idx}" class="px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold cursor-pointer" title="سحب المبلغ من ERP وتحديث البوت">⚡ سحب المبلغ</button>` : ''}
                     ${canCancel ? `<button data-cancel-bot-order="${idx}" class="px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer" title="تغيير حالة الطلبية إلى ملغي">🚫 إلغاء</button>` : ''}
-                    ${canSaveAlias ? `<button data-save-alias="${idx}" class="px-2 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-bold cursor-pointer" title="حفظ كاسم مستعار دائم للعميل">🔗 حفظ اسم</button>` : ''}
+                    ${canSaveAlias ? `<button data-add-to-dist="${idx}" class="px-2 py-1 rounded-lg ${r.erpIsKnownDistributor ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-teal-600 hover:bg-teal-700'} text-white font-bold cursor-pointer" title="ضمّ كعميل فرعي تابع للموزع ${escapeHtml(r.erpCustomerName || '')}">🏢 ${r.erpIsKnownDistributor ? 'ضمّ للموزع' : 'كموزع'}</button>` : ''}
+                    ${canSaveAlias ? `<button data-save-alias="${idx}" class="px-2 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-bold cursor-pointer" title="حفظ كاسم مستعار لنفس العميل">🔗 اسم مستعار</button>` : ''}
                     ${
                       st !== 'matched'
                         ? `<button data-toggle-resolve="${idx}" class="px-2 py-1 rounded-lg ${r.isResolved ? 'bg-amber-100 text-amber-800' : 'bg-emerald-600 hover:bg-emerald-700 text-white'} font-bold cursor-pointer" title="${r.isResolved ? 'إعادة فتح الملاحظة' : 'تمت المراجعة والإغلاق'}">${r.isResolved ? '↩️' : '✓'}</button>`

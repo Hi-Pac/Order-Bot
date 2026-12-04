@@ -9,6 +9,7 @@ import { formatCairoDate, formatCairoTime, normalizeArabicName } from '../parser
 import { parseExportedChat, parseLegacyTransfer, parseUnifiedTransfer } from '../parsers/transfer-parser';
 import { db } from '../repositories/db';
 import { applyErpAmountToBotOrder, runCrossAudit, syncOrderStatusesFromAudit } from '../services/audit-engine';
+import { mergeDistributorSubCustomers } from '../services/distributors';
 import { getMonthlyReconciliation, snapshotMonthlyOpeningFromERP } from '../services/reconciliation';
 import { applyReceiptAuditAmount, runVisionAuditPipeline } from '../services/vision-audit';
 import { whatsappManager } from '../whatsapp/manager';
@@ -492,6 +493,59 @@ apiRouter.delete('/audit/resolve', async (req, res) => {
     }
     const resolutions = await db.deleteAuditResolution(auditKey);
     res.json({ success: true, count: Object.keys(resolutions).length });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ---------------- DISTRIBUTORS MANAGEMENT (AUTO-DISCOVERY & MANUAL) ----------------
+apiRouter.get('/distributors', async (_req, res) => {
+  try {
+    const settings = await getSettings();
+    res.json({ success: true, distributorGroups: settings.distributor_groups || [] });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/distributors/upsert', async (req, res) => {
+  try {
+    const distributor = String(req.body?.distributor || '').trim();
+    const subCustomers = Array.isArray(req.body?.subCustomers)
+      ? (req.body.subCustomers as unknown[]).map((s) => String(s || '').trim()).filter(Boolean)
+      : req.body?.subCustomer
+        ? [String(req.body.subCustomer).trim()].filter(Boolean)
+        : [];
+    if (!distributor) {
+      res.status(400).json({ success: false, error: 'اسم الموزع مطلوب' });
+      return;
+    }
+    const settings = await getSettings();
+    const nextGroups = mergeDistributorSubCustomers(settings.distributor_groups || [], distributor, subCustomers);
+    const saved = await saveSettings({ distributor_groups: nextGroups });
+    res.json({ success: true, distributorGroups: saved.distributor_groups || nextGroups });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.put('/distributors', async (req, res) => {
+  try {
+    const groups = Array.isArray(req.body?.distributorGroups) ? req.body.distributorGroups : null;
+    if (!groups) {
+      res.status(400).json({ success: false, error: 'distributorGroups must be an array' });
+      return;
+    }
+    const sanitized = groups
+      .map((g: { distributor?: string; subCustomers?: string[] }) => ({
+        distributor: String(g?.distributor || '').trim(),
+        subCustomers: Array.isArray(g?.subCustomers)
+          ? g.subCustomers.map((s) => String(s || '').trim()).filter(Boolean)
+          : [],
+      }))
+      .filter((g: { distributor: string }) => Boolean(g.distributor));
+    const saved = await saveSettings({ distributor_groups: sanitized });
+    res.json({ success: true, distributorGroups: saved.distributor_groups || sanitized });
   } catch (err) {
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
   }

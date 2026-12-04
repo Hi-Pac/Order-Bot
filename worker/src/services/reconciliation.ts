@@ -1,7 +1,9 @@
 import { findMatchingCustomer, loadErpCache, syncFromERP } from '../lib/erp-client';
+import { getSettings } from '../lib/supabase';
 import { currentCairoYM, normalizeArabicName, round2 } from '../parsers/normalize';
 import { db } from '../repositories/db';
-import { BotOrder, BotTransfer, ErpCustomer } from '../types/models';
+import { BotOrder, BotTransfer, CustomerAliasEntry, DistributorGroup, ErpCustomer } from '../types/models';
+import { findDistributorForCustomer, isDistributorCustomer } from './distributors';
 
 export interface OpeningBalanceEntry {
   id: string;
@@ -25,6 +27,8 @@ export interface ReconciliationRow {
   netBalance: number;
   difference: number;
   status: string;
+  isDistributor?: boolean;
+  subCustomersRolledUp?: string[];
 }
 
 export interface ReconciliationResult {
@@ -79,9 +83,21 @@ export function computeReconciliation(params: {
   lockedAt: string | null;
   erpLastSyncAt: string | null;
   useOpeningSnapshot: boolean;
+  distributorGroups?: DistributorGroup[];
+  aliases?: Record<string, CustomerAliasEntry>;
 }): ReconciliationResult {
-  const { periodYm, orders, transfers, erpCustomers, openingBalances, lockedAt, erpLastSyncAt, useOpeningSnapshot } =
-    params;
+  const {
+    periodYm,
+    orders,
+    transfers,
+    erpCustomers,
+    openingBalances,
+    lockedAt,
+    erpLastSyncAt,
+    useOpeningSnapshot,
+    distributorGroups = [],
+    aliases = {},
+  } = params;
   const { startMs, endMs } = getMonthBoundsMs(periodYm);
 
   const periodOrders = orders.filter((o) => {
@@ -109,17 +125,46 @@ export function computeReconciliation(params: {
       ordersCount: number;
       transfersTotal: number;
       transfersCount: number;
+      isDistributor: boolean;
+      subCustomersSet: Set<string>;
     }
   >();
 
   const resolveCustomerKey = (rawName: string, rawPhone = '') => {
-    const erpMatch = findMatchingCustomer(erpCustomers, rawName, rawPhone);
+    // 1. Check if this sub-customer belongs to a Distributor -> roll up cleanly under the Distributor's ERP account!
+    const distInfo = findDistributorForCustomer(rawName, distributorGroups);
+    if (distInfo) {
+      const distErp =
+        erpCustomers.find((c) => isDistributorCustomer(c.name, distInfo.distributor)) ||
+        findMatchingCustomer(erpCustomers, distInfo.distributor, '', aliases);
+      if (distErp) {
+        const openVal = useOpeningSnapshot
+          ? openingBalances[distErp.id] !== undefined
+            ? Number(openingBalances[distErp.id].openingBalance)
+            : Number(distErp.current_balance) || 0
+          : 0;
+        return {
+          key: `erp:${distErp.id}`,
+          erpId: distErp.id,
+          displayName: distErp.name,
+          phone: distErp.phone || '',
+          erpCurrentBalance: Number(distErp.current_balance) || 0,
+          openingBalance: openVal,
+          isErpLinked: true,
+          isDistributor: true,
+          rolledSubCustomer: rawName.trim(),
+        };
+      }
+    }
+
+    const erpMatch = findMatchingCustomer(erpCustomers, rawName, rawPhone, aliases);
     if (erpMatch) {
       const openVal = useOpeningSnapshot
         ? openingBalances[erpMatch.id] !== undefined
           ? Number(openingBalances[erpMatch.id].openingBalance)
           : Number(erpMatch.current_balance) || 0
         : 0;
+      const isDist = distributorGroups.some((g) => isDistributorCustomer(erpMatch.name, g.distributor));
       return {
         key: `erp:${erpMatch.id}`,
         erpId: erpMatch.id,
@@ -128,6 +173,8 @@ export function computeReconciliation(params: {
         erpCurrentBalance: Number(erpMatch.current_balance) || 0,
         openingBalance: openVal,
         isErpLinked: true,
+        isDistributor: isDist,
+        rolledSubCustomer: '',
       };
     }
     const norm = normalizeArabicName(rawName);
@@ -140,6 +187,8 @@ export function computeReconciliation(params: {
       erpCurrentBalance: null,
       openingBalance: 0,
       isErpLinked: false,
+      isDistributor: false,
+      rolledSubCustomer: '',
     };
   };
 
@@ -157,9 +206,14 @@ export function computeReconciliation(params: {
         ordersCount: 0,
         transfersTotal: 0,
         transfersCount: 0,
+        isDistributor: meta.isDistributor,
+        subCustomersSet: new Set<string>(),
       });
     }
-    return customerMap.get(meta.key)!;
+    const entry = customerMap.get(meta.key)!;
+    if (meta.isDistributor) entry.isDistributor = true;
+    if (meta.rolledSubCustomer) entry.subCustomersSet.add(meta.rolledSubCustomer);
+    return entry;
   };
 
   if (useOpeningSnapshot) {
@@ -170,6 +224,7 @@ export function computeReconciliation(params: {
           : Number(c.current_balance) || 0;
       const curBal = Number(c.current_balance) || 0;
       if (Math.abs(openBal) > 0.01 || Math.abs(curBal) > 0.01) {
+        const isDist = distributorGroups.some((g) => isDistributorCustomer(c.name, g.distributor));
         ensureEntry({
           key: `erp:${c.id}`,
           erpId: c.id,
@@ -178,6 +233,8 @@ export function computeReconciliation(params: {
           erpCurrentBalance: curBal,
           openingBalance: openBal,
           isErpLinked: true,
+          isDistributor: isDist,
+          rolledSubCustomer: '',
         });
       }
     }
@@ -231,13 +288,22 @@ export function computeReconciliation(params: {
     totalNetDebt = round2(totalNetDebt + netBalance);
 
     return {
-      ...c,
+      key: c.key,
+      erpId: c.erpId,
+      name: c.name,
+      phone: c.phone,
+      isErpLinked: c.isErpLinked,
+      erpCurrentBalance: c.erpCurrentBalance,
+      ordersCount: c.ordersCount,
+      transfersCount: c.transfersCount,
       openingBalance: opening,
       ordersTotal: ordTot,
       transfersTotal: trfTot,
       netBalance,
       difference: -netBalance,
       status,
+      isDistributor: c.isDistributor,
+      subCustomersRolledUp: Array.from(c.subCustomersSet),
     };
   });
 
@@ -263,11 +329,13 @@ export function computeReconciliation(params: {
 
 export async function getMonthlyReconciliation(periodInput?: string): Promise<ReconciliationResult> {
   const periodYm = normalizePeriodYm(periodInput);
-  const [orders, transfers, erpCache, openingRow] = await Promise.all([
+  const [orders, transfers, erpCache, openingRow, settings, aliases] = await Promise.all([
     db.getOrders(),
     db.getTransfers(),
     loadErpCache(),
     db.getMonthlyOpening(periodYm),
+    getSettings(),
+    db.getAuditAliases(),
   ]);
 
   const useOpeningSnapshot = periodYm !== '2026-11';
@@ -282,6 +350,8 @@ export async function getMonthlyReconciliation(periodInput?: string): Promise<Re
     lockedAt: openingRow?.locked_at || null,
     erpLastSyncAt: erpCache.last_sync_at || null,
     useOpeningSnapshot,
+    distributorGroups: settings.distributor_groups || [],
+    aliases,
   });
 }
 
