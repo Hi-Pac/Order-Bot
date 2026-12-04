@@ -7,7 +7,15 @@ import {
   getMethodTag,
   normalizeAlef,
 } from '../parsers/normalize';
-import { BotOrder, BotOutflow, BotReceiptAudit, BotTransfer } from '../types/models';
+import {
+  AuditResolutionEntry,
+  BotOrder,
+  BotOutflow,
+  BotReceiptAudit,
+  BotTransfer,
+  CustomerAliasEntry,
+  ErpReturn,
+} from '../types/models';
 
 export const db = {
   // ---------------- GROUPS ----------------
@@ -653,6 +661,106 @@ export const db = {
       .maybeSingle();
     if (error) throw error;
     return (data as BotReceiptAudit) || null;
+  },
+
+  async getOrderById(id: string): Promise<BotOrder | null> {
+    const { data } = await getBotSupabase().from('bot_orders').select('*').eq('id', id).maybeSingle();
+    return (data as BotOrder) || null;
+  },
+
+  async getTransferById(id: string): Promise<BotTransfer | null> {
+    const { data } = await getBotSupabase().from('bot_transfers').select('*').eq('id', id).maybeSingle();
+    return (data as BotTransfer) || null;
+  },
+
+  async getOutflowById(id: string): Promise<BotOutflow | null> {
+    const { data } = await getBotSupabase().from('bot_outflows').select('*').eq('id', id).maybeSingle();
+    return (data as BotOutflow) || null;
+  },
+
+  // ---------------- AUDIT METADATA (ALIASES, RESOLUTIONS, ERP RETURNS CACHE) ----------------
+  async getAuditAliases(): Promise<Record<string, CustomerAliasEntry>> {
+    const row = await this.getMonthlyOpening('__audit_customer_aliases__');
+    return (row?.balances || {}) as Record<string, CustomerAliasEntry>;
+  },
+
+  async saveAuditAlias(
+    botNameNorm: string,
+    entry: CustomerAliasEntry
+  ): Promise<Record<string, CustomerAliasEntry>> {
+    const current = await this.getAuditAliases();
+    current[botNameNorm] = entry;
+    await getBotSupabase()
+      .from('bot_monthly_openings')
+      .upsert(
+        { period_ym: '__audit_customer_aliases__', locked_at: new Date().toISOString(), balances: current },
+        { onConflict: 'period_ym' }
+      );
+    return current;
+  },
+
+  async deleteAuditAlias(botNameNorm: string): Promise<Record<string, CustomerAliasEntry>> {
+    const current = await this.getAuditAliases();
+    delete current[botNameNorm];
+    await getBotSupabase()
+      .from('bot_monthly_openings')
+      .upsert(
+        { period_ym: '__audit_customer_aliases__', locked_at: new Date().toISOString(), balances: current },
+        { onConflict: 'period_ym' }
+      );
+    return current;
+  },
+
+  async getAuditResolutions(): Promise<Record<string, AuditResolutionEntry>> {
+    const row = await this.getMonthlyOpening('__audit_resolved_items__');
+    return (row?.balances || {}) as Record<string, AuditResolutionEntry>;
+  },
+
+  async saveAuditResolution(
+    auditKey: string,
+    note: string
+  ): Promise<Record<string, AuditResolutionEntry>> {
+    const current = await this.getAuditResolutions();
+    current[auditKey] = { key: auditKey, note: note || 'تمت المراجعة والتحقق', resolvedAt: new Date().toISOString() };
+    await getBotSupabase()
+      .from('bot_monthly_openings')
+      .upsert(
+        { period_ym: '__audit_resolved_items__', locked_at: new Date().toISOString(), balances: current },
+        { onConflict: 'period_ym' }
+      );
+    return current;
+  },
+
+  async deleteAuditResolution(auditKey: string): Promise<Record<string, AuditResolutionEntry>> {
+    const current = await this.getAuditResolutions();
+    delete current[auditKey];
+    await getBotSupabase()
+      .from('bot_monthly_openings')
+      .upsert(
+        { period_ym: '__audit_resolved_items__', locked_at: new Date().toISOString(), balances: current },
+        { onConflict: 'period_ym' }
+      );
+    return current;
+  },
+
+  async getCachedErpReturns(): Promise<ErpReturn[]> {
+    const row = await this.getMonthlyOpening('__erp_returns_cache__');
+    const payload = (row?.balances || {}) as { items?: ErpReturn[] };
+    return Array.isArray(payload.items) ? payload.items : [];
+  },
+
+  async saveCachedErpReturns(items: ErpReturn[], erpLastSyncAt: string | null): Promise<void> {
+    await getBotSupabase()
+      .from('bot_monthly_openings')
+      .upsert(
+        {
+          period_ym: '__erp_returns_cache__',
+          locked_at: new Date().toISOString(),
+          erp_last_sync_at: erpLastSyncAt,
+          balances: { items },
+        },
+        { onConflict: 'period_ym' }
+      );
   },
 
   // ---------------- MONTHLY OPENINGS ----------------

@@ -2,13 +2,13 @@ import express, { NextFunction, Request, Response } from 'express';
 import xlsx from 'xlsx';
 import { isBotSupabaseConfigured, isErpConfigured, isGeminiConfigured, isTelegramConfigured } from '../config/env';
 import { loadErpCache, syncFromERP } from '../lib/erp-client';
-import { sendTelegramAlert } from '../lib/notifier';
+import { sendAuditSummaryTelegramAlert, sendTelegramAlert } from '../lib/notifier';
 import { backgroundQueue } from '../lib/queue';
 import { getBotSupabase, getSettings, saveSettings } from '../lib/supabase';
-import { formatCairoDate, formatCairoTime } from '../parsers/normalize';
+import { formatCairoDate, formatCairoTime, normalizeArabicName } from '../parsers/normalize';
 import { parseExportedChat, parseLegacyTransfer, parseUnifiedTransfer } from '../parsers/transfer-parser';
 import { db } from '../repositories/db';
-import { runCrossAudit, syncOrderStatusesFromAudit } from '../services/audit-engine';
+import { applyErpAmountToBotOrder, runCrossAudit, syncOrderStatusesFromAudit } from '../services/audit-engine';
 import { getMonthlyReconciliation, snapshotMonthlyOpeningFromERP } from '../services/reconciliation';
 import { applyReceiptAuditAmount, runVisionAuditPipeline } from '../services/vision-audit';
 import { whatsappManager } from '../whatsapp/manager';
@@ -376,7 +376,12 @@ apiRouter.get('/audit', async (req, res) => {
   try {
     const from = String(req.query.from || '').trim() || '2026-11-01';
     const to = String(req.query.to || '').trim();
-    res.json(await runCrossAudit(from, to));
+    const includeCash = String(req.query.includeCash || '') === 'true';
+    const fresh = String(req.query.fresh || '') === 'true';
+    if (fresh && isErpConfigured()) {
+      await syncFromERP();
+    }
+    res.json(await runCrossAudit(from, to, includeCash));
   } catch (err) {
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
   }
@@ -389,6 +394,192 @@ apiRouter.post('/audit/sync-statuses', async (req, res) => {
     res.json(await syncOrderStatusesFromAudit(from, to));
   } catch (err) {
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/audit/apply-order-amount', async (req, res) => {
+  try {
+    const { botOrderId, erpAmount, erpStatus } = req.body || {};
+    res.json(await applyErpAmountToBotOrder(String(botOrderId || ''), Number(erpAmount || 0), erpStatus ? String(erpStatus) : undefined));
+  } catch (err) {
+    res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/audit/cancel-order', async (req, res) => {
+  try {
+    const botOrderId = String(req.body?.botOrderId || '').trim();
+    if (!botOrderId) {
+      res.status(400).json({ success: false, error: 'botOrderId مطلوب' });
+      return;
+    }
+    const updated = await db.updateOrder(botOrderId, { status: 'ملغي', is_edited: true });
+    if (!updated) {
+      res.status(404).json({ success: false, error: 'الطلبية غير موجودة' });
+      return;
+    }
+    res.json({ success: true, order: updated });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.get('/audit/aliases', async (_req, res) => {
+  try {
+    res.json({ success: true, aliases: await db.getAuditAliases() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/audit/aliases', async (req, res) => {
+  try {
+    const botName = String(req.body?.botName || '').trim();
+    const erpName = String(req.body?.erpName || '').trim();
+    const erpId = req.body?.erpId ? String(req.body.erpId) : null;
+    const norm = normalizeArabicName(botName);
+    if (!norm || !erpName) {
+      res.status(400).json({ success: false, error: 'يجب تحديد اسم العميل بالبوت واسمه في الـ ERP' });
+      return;
+    }
+    const aliases = await db.saveAuditAlias(norm, {
+      erpId,
+      erpName,
+      rawBotName: botName,
+      createdAt: new Date().toISOString(),
+    });
+    res.json({ success: true, aliases });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.delete('/audit/aliases', async (req, res) => {
+  try {
+    const key = String(req.body?.key || req.query.key || '').trim();
+    if (!key) {
+      res.status(400).json({ success: false, error: 'key مطلوب' });
+      return;
+    }
+    const aliases = await db.deleteAuditAlias(key);
+    res.json({ success: true, aliases });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/audit/resolve', async (req, res) => {
+  try {
+    const auditKey = String(req.body?.auditKey || '').trim();
+    const note = String(req.body?.note || 'تمت المراجعة والتحقق').trim();
+    if (!auditKey) {
+      res.status(400).json({ success: false, error: 'auditKey مطلوب' });
+      return;
+    }
+    const resolutions = await db.saveAuditResolution(auditKey, note);
+    res.json({ success: true, count: Object.keys(resolutions).length });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.delete('/audit/resolve', async (req, res) => {
+  try {
+    const auditKey = String(req.body?.auditKey || req.query.auditKey || '').trim();
+    if (!auditKey) {
+      res.status(400).json({ success: false, error: 'auditKey مطلوب' });
+      return;
+    }
+    const resolutions = await db.deleteAuditResolution(auditKey);
+    res.json({ success: true, count: Object.keys(resolutions).length });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/audit/send-telegram-summary', async (req, res) => {
+  try {
+    const from = String(req.body?.from || '2026-11-01').trim();
+    const to = String(req.body?.to || '').trim();
+    const includeCash = Boolean(req.body?.includeCash);
+    const report = await runCrossAudit(from, to, includeCash);
+    const result = await sendAuditSummaryTelegramAlert(report);
+    res.json({ success: result.sent, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/audit/export-excel', async (req, res) => {
+  try {
+    const from = String(req.body?.from || '2026-11-01').trim();
+    const to = String(req.body?.to || '').trim();
+    const includeCash = Boolean(req.body?.includeCash);
+    const onlyIssues = Boolean(req.body?.onlyIssues);
+    const report = await runCrossAudit(from, to, includeCash);
+
+    const filterRows = (arr: Array<Record<string, unknown>>) =>
+      onlyIssues ? arr.filter((r) => r.auditStatus !== 'matched' && !r.isResolved) : arr;
+
+    const wb = xlsx.utils.book_new();
+    const ordSheet = xlsx.utils.json_to_sheet(
+      filterRows(report.ordersAudit).map((r) => ({
+        الحالة: r.auditStatus,
+        التاريخ: r.ymd,
+        العميل: r.customerName,
+        'كود البوت': r.botId,
+        'مبلغ البوت': r.botAmount ?? '-',
+        'حالة البوت': r.botStatus,
+        'فاتورة ERP': r.erpSerial,
+        'مبلغ ERP': r.erpAmount ?? '-',
+        'حالة ERP': r.erpStatus,
+        الفرق: r.diff,
+        'تمت المراجعة': r.isResolved ? `نعم (${r.resolvedNote})` : 'لا',
+        الملاحظة: r.note,
+      }))
+    );
+    const trfSheet = xlsx.utils.json_to_sheet(
+      filterRows(report.transfersAudit).map((r) => ({
+        الحالة: r.auditStatus,
+        التاريخ: r.ymd,
+        العميل: r.customerName,
+        'كود البوت': r.botId,
+        'مبلغ البوت': r.botAmount ?? '-',
+        'قناة البوت': r.botChannel,
+        'تحصيل ERP': r.erpId,
+        'مبلغ ERP': r.erpAmount ?? '-',
+        'طريقة ERP': r.erpMethod,
+        الفرق: r.diff,
+        'تمت المراجعة': r.isResolved ? `نعم (${r.resolvedNote})` : 'لا',
+        الملاحظة: r.note,
+      }))
+    );
+    const outSheet = xlsx.utils.json_to_sheet(
+      filterRows(report.outflowsAudit).map((r) => ({
+        الحالة: r.auditStatus,
+        التاريخ: r.ymd,
+        المستفيد: r.customerName,
+        'كود البوت': r.botId,
+        'مبلغ البوت': r.botAmount ?? '-',
+        'قناة البوت': r.botChannel,
+        'سجل ERP': r.erpId,
+        'مبلغ ERP': r.erpAmount ?? '-',
+        'بيان ERP': r.erpCategory,
+        الفرق: r.diff,
+        'تمت المراجعة': r.isResolved ? `نعم (${r.resolvedNote})` : 'لا',
+        الملاحظة: r.note,
+      }))
+    );
+    xlsx.utils.book_append_sheet(wb, ordSheet, 'تدقيق الطلبيات');
+    xlsx.utils.book_append_sheet(wb, trfSheet, 'تدقيق التحويلات');
+    xlsx.utils.book_append_sheet(wb, outSheet, 'تدقيق المنصرف والمحفظة');
+
+    const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    res.setHeader('Content-Disposition', 'attachment; filename="cross-audit-report.xlsx"');
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.send(buffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 

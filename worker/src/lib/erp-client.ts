@@ -1,5 +1,12 @@
 import { env, isBotSupabaseConfigured, isErpConfigured } from '../config/env';
-import { ErpCustomer, ErpInvoice, ErpSyncCache, ErpWalletEntry } from '../types/models';
+import {
+  CustomerAliasEntry,
+  ErpCustomer,
+  ErpInvoice,
+  ErpReturn,
+  ErpSyncCache,
+  ErpWalletEntry,
+} from '../types/models';
 import { normalizeArabicName, round2 } from '../parsers/normalize';
 import { getBotSupabase } from './supabase';
 import { logger } from './logger';
@@ -14,6 +21,7 @@ const EMPTY_CACHE: ErpSyncCache = {
   wallet_ledger: [],
   factory_payments: [],
   office_payments: [],
+  returns: [],
 };
 
 let memoryCache: ErpSyncCache = { ...EMPTY_CACHE };
@@ -95,8 +103,14 @@ export async function loadErpCache(): Promise<ErpSyncCache> {
   }
   try {
     const sb = getBotSupabase();
-    const { data, error } = await sb.from('erp_sync_cache').select('*').eq('id', 1).maybeSingle();
+    const [{ data, error }, returnsRes] = await Promise.all([
+      sb.from('erp_sync_cache').select('*').eq('id', 1).maybeSingle(),
+      sb.from('bot_monthly_openings').select('balances').eq('period_ym', '__erp_returns_cache__').maybeSingle(),
+    ]);
     if (error) throw error;
+    const cachedReturns = Array.isArray((returnsRes.data?.balances as { items?: ErpReturn[] } | null)?.items)
+      ? ((returnsRes.data?.balances as { items: ErpReturn[] }).items)
+      : [];
     if (data) {
       memoryCache = {
         last_sync_at: data.last_sync_at || null,
@@ -108,6 +122,7 @@ export async function loadErpCache(): Promise<ErpSyncCache> {
         wallet_ledger: data.wallet_ledger || [],
         factory_payments: data.factory_payments || [],
         office_payments: data.office_payments || [],
+        returns: cachedReturns,
       };
     }
   } catch (err) {
@@ -121,35 +136,47 @@ export async function syncFromERP(): Promise<{
   lastSyncAt: string;
   counts: Record<string, number>;
 }> {
-  const [customers, products, recentInvoices, collections, rawWalletLedger, erpAppSettings, factoryPayments, officePayments] =
-    await Promise.all([
-      erpReadOnlyGet<ErpCustomer[]>(
-        'customers?select=id,name,phone,address,opening_balance,current_balance&order=name.asc&limit=5000'
-      ),
-      erpReadOnlyGet<Record<string, unknown>[]>('products?select=*&limit=5000'),
-      erpReadOnlyGet<ErpInvoice[]>(
-        'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,net_amount,delivery_status,status&is_deleted=is.false&order=date.desc&limit=1000'
-      ).catch(() =>
-        erpReadOnlyGet<ErpInvoice[]>(
-          'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,net_amount,delivery_status,status&deleted_at=is.null&order=date.desc&limit=1000'
-        )
-      ),
-      erpReadOnlyGet<ErpSyncCache['collections']>(
-        'collections?select=id,date,customer_id,customer_name,invoice_serial,amount,method,employee,notes&order=date.desc&limit=1000'
-      ).catch(() => []),
-      erpReadOnlyGetAll<ErpWalletEntry>(
-        'wallet_ledger?select=id,date,direction,category,counterparty,invoice_serial,amount,method,balance,notes&order=date.asc,id.asc'
-      ).catch(() => []),
-      erpReadOnlyGet<Array<{ id?: string; data?: { openingWalletBalance?: number } }>>(
-        'app_settings?select=id,data&limit=5'
-      ).catch(() => []),
-      erpReadOnlyGet<ErpSyncCache['factory_payments']>(
-        'factory_payments?select=id,date,amount,method,reference,notes&order=date.desc&limit=1000'
-      ).catch(() => []),
-      erpReadOnlyGet<Record<string, unknown>[]>(
-        'office_payments?select=id,date,amount,category,method,reference,notes&order=date.desc&limit=1000'
-      ).catch(() => []),
-    ]);
+  const [
+    customers,
+    products,
+    recentInvoices,
+    collections,
+    rawWalletLedger,
+    erpAppSettings,
+    factoryPayments,
+    officePayments,
+    erpReturns,
+  ] = await Promise.all([
+    erpReadOnlyGetAll<ErpCustomer>(
+      'customers?select=id,name,phone,address,opening_balance,current_balance&order=name.asc'
+    ),
+    erpReadOnlyGetAll<Record<string, unknown>>('products?select=*&order=id.asc'),
+    erpReadOnlyGetAll<ErpInvoice>(
+      'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,net_amount,delivery_status,status&is_deleted=is.false&date=gte.2026-10-01&order=date.desc,id.desc'
+    ).catch(() =>
+      erpReadOnlyGetAll<ErpInvoice>(
+        'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,net_amount,delivery_status,status&deleted_at=is.null&date=gte.2026-10-01&order=date.desc,id.desc'
+      )
+    ),
+    erpReadOnlyGetAll<ErpSyncCache['collections'][number]>(
+      'collections?select=id,date,customer_id,customer_name,invoice_serial,amount,method,employee,notes&date=gte.2026-10-01&order=date.desc,id.desc'
+    ).catch(() => []),
+    erpReadOnlyGetAll<ErpWalletEntry>(
+      'wallet_ledger?select=id,date,direction,category,counterparty,invoice_serial,amount,method,balance,notes&order=date.asc,id.asc'
+    ).catch(() => []),
+    erpReadOnlyGet<Array<{ id?: string; data?: { openingWalletBalance?: number } }>>(
+      'app_settings?select=id,data&limit=5'
+    ).catch(() => []),
+    erpReadOnlyGetAll<ErpSyncCache['factory_payments'][number]>(
+      'factory_payments?select=id,date,amount,method,reference,notes&date=gte.2026-10-01&order=date.desc,id.desc'
+    ).catch(() => []),
+    erpReadOnlyGetAll<Record<string, unknown>>(
+      'office_payments?select=id,date,amount,category,method,reference,notes&date=gte.2026-10-01&order=date.desc,id.desc'
+    ).catch(() => []),
+    erpReadOnlyGetAll<ErpReturn>(
+      'returns?select=id,date,customer_id,customer_name,amount,invoice_serial,reason&date=gte.2026-10-01&order=date.desc,id.desc'
+    ).catch(() => []),
+  ]);
 
   const erpOpeningWalletBalance = Number(
     erpAppSettings?.find((s) => s.id === 'main')?.data?.openingWalletBalance ??
@@ -173,15 +200,31 @@ export async function syncFromERP(): Promise<{
     wallet_ledger: walletLedger || [],
     factory_payments: factoryPayments || [],
     office_payments: officePayments || [],
+    returns: erpReturns || [],
   };
 
   memoryCache = nextCache;
 
   if (isBotSupabaseConfigured()) {
     const sb = getBotSupabase();
-    const { error } = await sb.from('erp_sync_cache').upsert({ id: 1, ...nextCache }, { onConflict: 'id' });
+    const { returns: returnsList, ...dbCachePayload } = nextCache;
+    const [{ error }, returnsSave] = await Promise.all([
+      sb.from('erp_sync_cache').upsert({ id: 1, ...dbCachePayload }, { onConflict: 'id' }),
+      sb.from('bot_monthly_openings').upsert(
+        {
+          period_ym: '__erp_returns_cache__',
+          locked_at: nowIso,
+          erp_last_sync_at: nowIso,
+          balances: { items: returnsList || [] },
+        },
+        { onConflict: 'period_ym' }
+      ),
+    ]);
     if (error) {
       logger.error({ error }, 'Failed persisting erp_sync_cache to Bot Supabase');
+    }
+    if (returnsSave.error) {
+      logger.warn({ error: returnsSave.error }, 'Failed persisting ERP returns cache');
     }
   }
 
@@ -197,14 +240,27 @@ export async function syncFromERP(): Promise<{
       walletLedger: nextCache.wallet_ledger.length,
       factoryPayments: nextCache.factory_payments.length,
       officePayments: nextCache.office_payments.length,
+      returns: (nextCache.returns || []).length,
     },
   };
 }
 
+function cleanCustomerForMatch(raw: string): string {
+  const cleaned = String(raw || '')
+    .replace(/(?:لاغي|ملغي|ملغى|لاغى)/gi, ' ')
+    .replace(/[0-9٠-٩]+/g, ' ')
+    .replace(/^(?:ا|أ|إ|م|أستاذ|استاذ|المهندس|مهندس|الحاج|حاج|معرض|محل|شركة|شركه|الاستاذ|الأستاذ)\s*[/\\.\-:]?\s*/gi, '')
+    .replace(/[^\u0600-\u06FFa-zA-Z\s]/g, ' ');
+  return normalizeArabicName(cleaned);
+}
+
+const GENERIC_FIRST_NAMES = new Set(['محمد', 'احمد', 'محمود', 'علي', 'حسن', 'حسين', 'خالد', 'طارق', 'ياسر', 'علاء', 'سيد', 'ابراهيم', 'مصطفي', 'عمرو', 'عمر', 'ايمن', 'هاني', 'وليد', 'شريف', 'سمير', 'تامر', 'كريم', 'عبد', 'ابو', 'تبع']);
+
 export function findMatchingCustomer(
   customers: ErpCustomer[],
   name: string,
-  phone = ''
+  phone = '',
+  aliases?: Record<string, CustomerAliasEntry>
 ): ErpCustomer | null {
   if (!customers.length) return null;
 
@@ -215,16 +271,60 @@ export function findMatchingCustomer(
     if (byPhone) return byPhone;
   }
 
-  const target = normalizeArabicName(name);
+  const rawNorm = normalizeArabicName(name);
+  const target = cleanCustomerForMatch(name) || rawNorm;
+
+  // 1. Learned Alias check first (highest priority after exact phone!)
+  if (aliases && (aliases[rawNorm] || aliases[target])) {
+    const alias = aliases[rawNorm] || aliases[target];
+    if (alias.erpId) {
+      const byId = customers.find((c) => c.id === alias.erpId);
+      if (byId) return byId;
+    }
+    const aliasNorm = normalizeArabicName(alias.erpName);
+    const byAliasName = customers.find((c) => normalizeArabicName(c.name) === aliasNorm);
+    if (byAliasName) return byAliasName;
+  }
+
   if (!target || target.length < 3) return null;
 
-  const exact = customers.find((c) => normalizeArabicName(c.name) === target);
+  // 2. Exact normalized match
+  const exact = customers.find((c) => {
+    const cn = cleanCustomerForMatch(c.name) || normalizeArabicName(c.name);
+    return cn === target || normalizeArabicName(c.name) === rawNorm;
+  });
   if (exact) return exact;
 
-  return (
-    customers.find((c) => {
-      const cn = normalizeArabicName(c.name);
+  // 3. Substring match (avoid matching single generic names like "محمد" against "محمد حسن")
+  const targetTokens = target.split(/\s+/).filter((t) => t.length >= 2);
+  const isSingleGeneric = targetTokens.length === 1 && GENERIC_FIRST_NAMES.has(targetTokens[0]);
+  if (!isSingleGeneric) {
+    const sub = customers.find((c) => {
+      const cn = cleanCustomerForMatch(c.name) || normalizeArabicName(c.name);
       return Boolean(cn && (cn.includes(target) || target.includes(cn)));
-    }) || null
-  );
+    });
+    if (sub) return sub;
+  }
+
+  // 4. Token-overlap match (requires >= 2 matching tokens with at least 1 non-generic surname/distinct token)
+  if (targetTokens.length >= 2) {
+    let bestCust: ErpCustomer | null = null;
+    let bestScore = 0;
+    for (const c of customers) {
+      const cn = cleanCustomerForMatch(c.name) || normalizeArabicName(c.name);
+      const cTokens = new Set(cn.split(/\s+/).filter((t) => t.length >= 2));
+      const matched = targetTokens.filter((t) => cTokens.has(t));
+      const hasDistinct = matched.some((t) => !GENERIC_FIRST_NAMES.has(t) && t.length >= 3);
+      if (matched.length >= 2 && hasDistinct) {
+        const score = matched.length / Math.max(targetTokens.length, cTokens.size);
+        if (score > bestScore) {
+          bestScore = score;
+          bestCust = c;
+        }
+      }
+    }
+    if (bestCust && bestScore >= 0.45) return bestCust;
+  }
+
+  return null;
 }

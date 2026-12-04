@@ -107,7 +107,7 @@ function normalizeMethodGroup(m = ''): 'instapay' | 'wallet' | 'bank' | 'other' 
 
 export function compareReceiptWithText(
   vision: ReceiptVisionResult,
-  textData: { amount?: number; method?: string; channel?: string; recipient?: string } = {},
+  textData: { amount?: number; method?: string; channel?: string; recipient?: string; recordType?: string } = {},
   existingRefAudit: BotReceiptAudit | null = null
 ): { auditStatus: string; issues: string[] } {
   const issues: string[] = [];
@@ -143,10 +143,26 @@ export function compareReceiptWithText(
     }
   }
 
-  const vChan = String(vision.detectedChannel || '');
-  const tChan = String(textData.recipient || textData.channel || '');
-  if ((vChan === 'فودافون 1' && tChan.includes('2')) || (vChan === 'فودافون 2' && tChan.includes('1'))) {
-    issues.push(`اختلاف رقم المحفظة: الإيصال على ${vChan} والموظف كتب ${tChan}`);
+  // Full channel & recipient verification (فودافون 1/2، أبو العز، عادل، المصنع)
+  const vChan = String(vision.detectedChannel || '').trim();
+  const tChan = String(textData.recipient || textData.channel || '').trim();
+  if (vChan && vChan !== 'غير محدد' && tChan) {
+    if ((vChan === 'فودافون 1' && tChan.includes('2')) || (vChan === 'فودافون 2' && tChan.includes('1'))) {
+      issues.push(`اختلاف رقم المحفظة: الإيصال على ${vChan} والموظف كتب ${tChan}`);
+    } else if (vChan.includes('عادل') && (tChan.includes('أبو العز') || tChan.includes('ابو العز') || tChan.includes('فودافون 1') || tChan.includes('فودافون 2'))) {
+      issues.push(`اختلاف الحساب المستلم: الإيصال على "${vChan}" والموظف كتب "${tChan}"`);
+    } else if (vChan.includes('أبو العز') && (tChan.includes('عادل') || tChan.includes('فودافون 1') || tChan.includes('فودافون 2'))) {
+      issues.push(`اختلاف الحساب المستلم: الإيصال على "${vChan}" والموظف كتب "${tChan}"`);
+    } else if ((vChan === 'فودافون 1' || vChan === 'فودافون 2') && (tChan.includes('عادل') || tChan.includes('أبو العز') || tChan.includes('ابو العز'))) {
+      issues.push(`اختلاف الحساب المستلم: الإيصال على "${vChan}" (محفظة المكتب) والموظف كتب "${tChan}"`);
+    }
+  }
+
+  // Direction sanity check (incoming transfer vs outgoing factory/outflow)
+  if (textData.recordType === 'transfer' && vision.direction === 'out' && vChan === 'المصنع') {
+    issues.push('اتجاه الإيصال (صادر للمصنع) لكن الحركة مسجلة كتحويل وارد من عميل — يرجى التحقق');
+  } else if (textData.recordType === 'outflow' && vision.direction === 'in') {
+    issues.push('اتجاه الإيصال (وارد) لكن الحركة مسجلة كمنصرف صادر — يرجى التحقق');
   }
 
   if (existingRefAudit) return { auditStatus: 'duplicate', issues };
@@ -169,7 +185,11 @@ export async function runVisionAuditPipeline(params: {
   const storagePath = await db.uploadReceiptToStorage(params.msgId || `manual-${Date.now()}`, params.buffer, params.mimeType);
   const vision = await analyzeReceiptImage(params.buffer, params.mimeType, params.captionHint || '');
   const existingRef = vision.referenceNumber ? await db.findReceiptAuditByRef(vision.referenceNumber) : null;
-  const comparison = compareReceiptWithText(vision, params.textData || {}, existingRef);
+  const comparison = compareReceiptWithText(
+    vision,
+    { ...(params.textData || {}), recordType: params.linkedRecordType },
+    existingRef
+  );
 
   const savedAudit = await db.saveReceiptAudit({
     whatsapp_msg_id: params.msgId || null,

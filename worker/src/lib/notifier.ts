@@ -131,3 +131,43 @@ export async function sendAiReviewOrderTelegramAlert(order: BotOrder): Promise<v
     cooldownMs: 60_000,
   });
 }
+
+export async function sendAuditSummaryTelegramAlert(report: {
+  range: { from: string; to: string };
+  summary: {
+    orders: Record<string, number>;
+    transfers: Record<string, number>;
+    outflows: Record<string, number>;
+    wallet: {
+      botWalletBalance: number;
+      erpLatestWalletBal: number | null;
+      walletVariance: number | null;
+    };
+  };
+}): Promise<{ sent: boolean; reason?: string }> {
+  const w = report.summary.wallet;
+  const o = report.summary.orders;
+  const t = report.summary.transfers;
+  const out = report.summary.outflows;
+  const varianceLine =
+    w.walletVariance !== null
+      ? Math.abs(w.walletVariance) < 0.01
+        ? '✅ <b>محفظة المكتب:</b> متطابقة 100% مع الـ ERP'
+        : `🚨 <b>فرق محفظة المكتب:</b> <b>${w.walletVariance.toLocaleString('en-US')} ج.م</b> (البوت ${w.botWalletBalance.toLocaleString('en-US')} / ERP ${Number(w.erpLatestWalletBal || 0).toLocaleString('en-US')})`
+      : `💰 <b>رصيد المحفظة (البوت):</b> ${w.botWalletBalance.toLocaleString('en-US')} ج.م`;
+
+  const lines = [
+    '🛡️ <b>تقرير رادار التدقيق العابر (البوت ↔ Elharamain ERP)</b>',
+    `📅 <b>الفترة:</b> ${escapeTelegramHtml(report.range.from)} ← ${escapeTelegramHtml(report.range.to)}`,
+    '━━━━━━━━━━━━━━━━━',
+    varianceLine,
+    '',
+    `📦 <b>الطلبيات:</b> ✅ ${o.matched || 0} مطابق | ⚠️ ${o.missing_bot_amount || 0} ناقص مبلغ | 💰 ${o.amount_mismatch || 0} فرق مبلغ | 🔄 ${o.status_mismatch || 0} فرق حالة | 🔗 ${o.suggested_match || 0} تطابق مقترح | ❌ ${o.missing_in_erp || 0} ناقص بالـ ERP`,
+    `💸 <b>التحويلات الإلكترونية:</b> ✅ ${t.matched || 0} مطابق | 🏦 ${t.channel_mismatch || 0} فرق قناة | 💰 ${t.amount_mismatch || 0} فرق مبلغ | 🔗 ${t.suggested_match || 0} تطابق مقترح | ❌ ${t.missing_in_erp || 0} ناقص بالـ ERP | ℹ️ ${t.missing_in_bot || 0} ناقص بالبوت`,
+    `📤 <b>المنصرف والمحفظة:</b> ✅ ${out.matched || 0} مطابق | ❌ ${out.missing_in_erp || 0} ناقص بالـ ERP | ℹ️ ${out.missing_in_bot || 0} ناقص بالبوت`,
+    '',
+    `🔗 <a href="https://order-bot.mo-tiger-789.workers.dev">فتح رادار التدقيق للمراجعة والمعالجة الفورية</a>`,
+  ];
+
+  return sendTelegramAlert(lines.join('\n'));
+}

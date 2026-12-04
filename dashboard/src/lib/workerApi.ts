@@ -30,18 +30,23 @@ export async function workerFetch<T = unknown>(
   return (await res.json()) as T;
 }
 
-export async function workerDownloadExcel(endpoint: string, filename: string, ids: string[] = []): Promise<void> {
+export async function workerDownloadExcel(
+  endpoint: string,
+  filename: string,
+  idsOrBody: string[] | Record<string, unknown> = []
+): Promise<void> {
   if (!WORKER_API_URL) {
     throw new Error('لم يتم ضبط رابط الـ Bot Worker (VITE_WORKER_API_URL) بعد');
   }
   const token = await getAccessToken();
+  const payload = Array.isArray(idsOrBody) ? { ids: idsOrBody } : idsOrBody;
   const res = await fetch(`${WORKER_API_URL}${endpoint}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({ ids }),
+    body: JSON.stringify(payload),
   });
 
   if (!res.ok) {

@@ -218,6 +218,29 @@ export interface ErpFactoryPayment {
   notes?: string | null;
 }
 
+export interface ErpReturn {
+  id: string;
+  date: string;
+  customer_id?: string | null;
+  customer_name?: string | null;
+  amount?: number | null;
+  invoice_serial?: string | null;
+  reason?: string | null;
+}
+
+export interface CustomerAliasEntry {
+  erpId: string | null;
+  erpName: string;
+  rawBotName: string;
+  createdAt: string;
+}
+
+export interface AuditResolutionEntry {
+  key: string;
+  note: string;
+  resolvedAt: string;
+}
+
 export interface ErpSyncCache {
   last_sync_at: string | null;
   customers: ErpCustomer[];
@@ -228,4 +251,5 @@ export interface ErpSyncCache {
   wallet_ledger: ErpWalletEntry[];
   factory_payments: ErpFactoryPayment[];
   office_payments: Record<string, unknown>[];
+  returns?: ErpReturn[];
 }

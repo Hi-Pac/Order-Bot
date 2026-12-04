@@ -3,6 +3,7 @@ import test from 'node:test';
 import { computeErpWalletRunningBalances } from '../lib/erp-client';
 import { computeCrossAudit } from '../services/audit-engine';
 import { computeReconciliation, normalizePeriodYm } from '../services/reconciliation';
+import { compareReceiptWithText } from '../services/vision-audit';
 import { BotOrder, BotOutflow, BotTransfer, ErpSyncCache } from '../types/models';
 
 const baseOrder = (overrides: Partial<BotOrder>): BotOrder => ({
@@ -201,4 +202,108 @@ test('ERP wallet running balance and Cross-Audit variance match 100% with openin
   assert.equal(report.summary.wallet.botWalletBalance, 77187.27);
   assert.equal(report.summary.wallet.erpLatestWalletBal, 77187.27);
   assert.equal(report.summary.wallet.walletVariance, 0);
+});
+
+test('Audit Engine V2: Two-Pass prevents greedy stealing, groups split transfers, detects channel/alias/outflows', () => {
+  const erpCache: ErpSyncCache = {
+    last_sync_at: '2026-12-04T12:00:00Z',
+    customers: [
+      { id: 'c_emad', name: 'احمد عماد', current_balance: 0 },
+      { id: 'c_abd', name: 'محمد عبدالله', current_balance: 0 },
+      { id: 'c_youssef', name: 'يوسف طه', current_balance: 0 },
+    ],
+    products: [],
+    in_progress_invoices: [],
+    recent_invoices: [
+      { id: 'i1', serial: 'INV-30', date: '2026-11-30', customer_id: 'c_emad', customer_name: 'احمد عماد', net_amount: 3459.6, delivery_status: 'delivered', status: 'active' },
+      { id: 'i2', serial: 'INV-02', date: '2026-12-02', customer_id: 'c_emad', customer_name: 'احمد عماد', net_amount: 230.64, delivery_status: 'in_progress', status: 'active' },
+      { id: 'i3', serial: 'INV-01', date: '2026-12-01', customer_id: 'c_youssef', customer_name: 'يوسف طه', net_amount: 5654.4, delivery_status: 'delivered', status: 'active' },
+      { id: 'i4', serial: 'INV-03', date: '2026-12-03', customer_id: 'c_abd', customer_name: 'محمد عبدالله', net_amount: 14558.75, delivery_status: 'in_progress', status: 'active' },
+    ],
+    collections: [
+      { id: 'col1', date: '2026-12-03', customer_id: 'c_abd', customer_name: 'محمد عبدالله', amount: 3550, method: 'vodafone' },
+      { id: 'col2', date: '2026-12-03', customer_id: 'c_emad', customer_name: 'احمد عماد', amount: 1500, method: 'cash_factory' },
+      { id: 'col3', date: '2026-12-02', customer_id: 'c_youssef', customer_name: 'يوسف طه', amount: 2000, method: 'bank' },
+    ],
+    wallet_ledger: [
+      { id: 'w1', date: '2026-12-01', direction: 'out', amount: 50000, balance: 77187.27, category: 'factory', notes: 'المصنع' },
+    ],
+    factory_payments: [],
+    office_payments: [],
+    returns: [],
+  };
+
+  const report = computeCrossAudit({
+    fromYMD: '2026-11-28',
+    toYMD: '2026-12-04',
+    orders: [
+      // Newer order (4613) MUST NOT steal INV-30 (3459.6) from older exact match (3460)!
+      baseOrder({ id: 'ORD-NEW', message_ts: '2026-12-01T10:00:00+02:00', customer_name: 'احمد عماد', collection_amount: 4613, status: 'تم التسليم' }),
+      baseOrder({ id: 'ORD-EXACT', message_ts: '2026-11-30T10:00:00+02:00', customer_name: 'احمد عماد', collection_amount: 3460, status: 'تم التسليم' }),
+      // Different name, same day & amount -> suggested_match
+      baseOrder({ id: 'ORD-ALIAS', message_ts: '2026-12-01T11:00:00+02:00', customer_name: 'محمد الشريف', collection_amount: 5655, status: 'تم التسليم' }),
+      // Missing Part 2 amount -> missing_bot_amount
+      baseOrder({ id: 'ORD-ZERO', message_ts: '2026-12-03T11:00:00+02:00', customer_name: 'محمد عبدالله', collection_amount: 0, status: 'قيد التشغيل' }),
+      // Unmarked cancelled order -> cancelled_unmarked
+      baseOrder({ id: 'ORD-LAGHI', message_ts: '2026-12-02T11:00:00+02:00', customer_name: 'عميل تجريبي لاغي', collection_amount: 900, status: 'قيد التشغيل' }),
+    ],
+    transfers: [
+      // Split same-day transfers (3500 + 50 = 3550) must match single ERP collection (3550)!
+      baseTransfer({ id: 'T1', message_ts: '2026-12-03T10:00:00+02:00', customer_name: 'محمد عبدالله', amount: 3500, recipient: 'فودافون 1' }),
+      baseTransfer({ id: 'T2', message_ts: '2026-12-03T11:00:00+02:00', customer_name: 'محمد عبدالله', amount: 50, recipient: 'فودافون 1' }),
+      // Channel mismatch: Bot says Office Wallet (فودافون 1) vs ERP says bank!
+      baseTransfer({ id: 'T3', message_ts: '2026-12-02T10:00:00+02:00', customer_name: 'يوسف طه', amount: 2000, recipient: 'فودافون 1' }),
+    ],
+    outflows: [
+      baseOutflow({ id: 'OUT-1', message_ts: '2026-12-01T12:00:00+02:00', amount: 50000 }),
+      baseOutflow({ id: 'OUT-EXTRA', message_ts: '2026-12-02T12:00:00+02:00', amount: 7500 }),
+    ],
+    erpCache,
+    openingBalance: 52317.27,
+    distributorGroups: [],
+    includeCashCollections: false,
+  });
+
+  // Verify Two-Pass matched ORD-EXACT with INV-30!
+  const exactRow = report.ordersAudit.find((r) => r.botId === 'ORD-EXACT');
+  assert.equal(exactRow?.auditStatus, 'matched');
+  assert.equal(exactRow?.erpSerial, 'INV-30');
+
+  // Verify suggested_match, missing_bot_amount, cancelled_unmarked
+  assert.equal(report.ordersAudit.find((r) => r.botId === 'ORD-ALIAS')?.auditStatus, 'suggested_match');
+  assert.equal(report.ordersAudit.find((r) => r.botId === 'ORD-ZERO')?.auditStatus, 'missing_bot_amount');
+  assert.equal(report.ordersAudit.find((r) => r.botId === 'ORD-LAGHI')?.auditStatus, 'cancelled_unmarked');
+
+  // Verify grouped transfers matched 3500+50 == 3550, cash_factory excluded, channel_mismatch detected!
+  assert.equal(report.summary.transfers.matched, 1);
+  assert.equal(report.summary.transfers.channel_mismatch, 1);
+  assert.equal(report.summary.transfers.excludedCashCount, 1);
+
+  // Verify Outflows Audit matched 50000 and caught missing 7500 in ERP!
+  assert.equal(report.summary.outflows.matched, 1);
+  assert.equal(report.summary.outflows.missing_in_erp, 1);
+});
+
+test('Vision Receipt Audit catches full channel mismatch and direction conflict', () => {
+  const res = compareReceiptWithText(
+    {
+      isReceipt: true,
+      receiptType: 'instapay',
+      direction: 'in',
+      amount: 5000,
+      currency: 'EGP',
+      referenceNumber: 'REF123456',
+      receiptDateTime: '2026-12-04',
+      senderAccount: 'عميل',
+      recipientAccount: '01007700721',
+      detectedChannel: 'أ/ محمد عادل',
+      detectedMethod: 'إنستاباي',
+      confidence: 0.98,
+      summary: 'تحويل إنستاباي',
+    },
+    { amount: 5000, method: 'إنستاباي', recipient: 'أ/ محمد أبو العز', recordType: 'outflow' }
+  );
+  assert.equal(res.auditStatus, 'mismatch');
+  assert.ok(res.issues.some((i) => i.includes('اختلاف الحساب المستلم')));
+  assert.ok(res.issues.some((i) => i.includes('اتجاه الإيصال')));
 });

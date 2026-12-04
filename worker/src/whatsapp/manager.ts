@@ -427,10 +427,31 @@ export class WhatsAppManager {
     const isTransfersGroup = settings.transfers_group_id
       ? jid === settings.transfers_group_id
       : groupName === (settings.transfers_group_name || 'تحويلات وسط الدلتا');
+    const isFactoryGroup =
+      jid === settings.factory_transfers_group_id ||
+      (groupName.includes('تحويل فودافون') && !groupName.includes('مرتجع'));
 
     const mediaPayload = this.buildMediaPayload(m, mc);
 
-    // 3. Bare Media (Image/PDF without text) in Transfers Group -> 2-min grace period + async Vision
+    // 3a. Bare Media in Factory Group -> queue Vision audit immediately (no group spam reply)
+    if (isFactoryGroup && hasMedia && body.length < 3 && !isHistory) {
+      if (mediaPayload && isGeminiConfigured()) {
+        backgroundQueue.enqueue(`vision:factory-bare:${msgId}`, async () => {
+          const buf = await mediaPayload.downloadBuffer();
+          if (!buf) return;
+          await runVisionAuditPipeline({
+            buffer: buf,
+            mimeType: mediaPayload.mimeType,
+            msgId,
+            linkedRecordType: 'bare_image',
+            senderName: contactName,
+          });
+        });
+      }
+      return;
+    }
+
+    // 3b. Bare Media (Image/PDF without text) in Transfers Group -> 2-min grace period + async Vision
     if (isTransfersGroup && hasMedia && body.length < 3 && !fromMe && !isHistory) {
       if (mediaPayload) {
         this.recentGroupMedia.set(sender, { payload: mediaPayload, timestamp: Date.now() });
@@ -595,8 +616,6 @@ export class WhatsAppManager {
     }
 
     // Route 3: Factory Outflows Group
-    const isFactoryGroup =
-      jid === settings.factory_transfers_group_id || (groupName.includes('تحويل فودافون') && !groupName.includes('مرتجع'));
     if (isFactoryGroup) {
       await handleFactoryGroupMessage({
         body,
