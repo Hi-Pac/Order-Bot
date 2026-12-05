@@ -79,6 +79,21 @@ export const db = {
     await getBotSupabase().from('bot_messages').upsert(msg, { onConflict: 'id' });
   },
 
+  async getMessageById(id: string): Promise<{
+    id: string;
+    sender: string;
+    sender_name: string;
+    from_me: boolean;
+    group_id: string;
+    group_name: string;
+    body: string;
+    has_media: boolean;
+  } | null> {
+    if (!id) return null;
+    const { data } = await getBotSupabase().from('bot_messages').select('*').eq('id', id).maybeSingle();
+    return data || null;
+  },
+
   async getLatestMessageForGroup(groupId: string) {
     const { data } = await getBotSupabase()
       .from('bot_messages')

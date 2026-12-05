@@ -29,6 +29,7 @@ export interface ParsedOrder extends ParsedOrderPart1, ParsedOrderPart2 {
 export type QuickOrderCommand =
   | { type: 'amount'; value: number }
   | { type: 'phone'; value: string }
+  | { type: 'multi'; amount?: number; phone?: string }
   | { type: 'cancel' }
   | null;
 
@@ -73,18 +74,40 @@ export function isOrderPart2(text: string): boolean {
 }
 
 export function parseQuickOrderCommand(body: string): QuickOrderCommand {
-  const norm = normalizeArabicDigits(cleanText(body));
-  const mAmount = norm.match(/^(?:تعديل|تغيير|تحديث)\s*(?:التحصيل|المبلغ|المطلوب)?\s*[:/\-]?\s*(\d+(?:\.\d+)?)/);
-  if (mAmount) {
-    return { type: 'amount', value: parseFloat(mAmount[1]) };
-  }
-  const mPhone = norm.match(/^(?:تعديل|تغيير|تحديث)\s*(?:الهاتف|التليفون|الموبايل|الرقم)\s*[:/\-]?\s*(01[0125]\d{8})/);
-  if (mPhone) {
-    return { type: 'phone', value: mPhone[1] };
-  }
-  if (/^(?:إلغاء|الغاء)\s*(?:الطلب|الطلبية|الطلبيه|الاوردر)?$/i.test(norm)) {
+  const norm = normalizeArabicDigits(cleanText(body))
+    .replace(/^[\u2B05\u25C0\uFE0F⬅◀•\-*📌✏️🚫\s]+/gu, '')
+    .trim();
+  if (!norm) return null;
+
+  if (/^(?:إلغاء|الغاء|لاغي|لاغى|ملغي|ملغى)(?:\s*(?:الطلب|الطلبية|الطلبيه|الاوردر|الأوردر))?$/i.test(norm)) {
     return { type: 'cancel' };
   }
+
+  // Must start with an explicit edit keyword (تعديل / تغيير / تحديث) — note: JS \b does not work on Arabic!
+  if (!/^(?:تعديل|تغيير|تحديث)(?:\s|[:/\-\n]|$)/i.test(norm)) return null;
+
+  const rest = norm.replace(/^(?:تعديل|تغيير|تحديث)\s*[:/\-\n]*\s*/i, '').trim();
+  if (!rest) return null;
+
+  const phoneMatch = rest.match(/(01[0125]\d{8})/);
+  const phone = phoneMatch ? phoneMatch[1] : '';
+  const withoutPhone = phone ? rest.replace(phone, ' ') : rest;
+
+  const amtMatch =
+    withoutPhone.match(/(?:التحصيل|المبلغ|المطلوب|تحصيل)\s*[:/\-\s]*(\d+(?:\.\d+)?)/i) ||
+    withoutPhone.match(/(?:^|\n)\s*(\d+(?:\.\d+)?)\s*(?:ج|جنيه|ج\.م)?(?:\s|$)/);
+  const amount = amtMatch ? parseFloat(amtMatch[1]) : 0;
+
+  if (amount > 0 && phone) {
+    return { type: 'multi', amount, phone };
+  }
+  if (amount > 0 && !/^01[0125]\d{8}$/.test(String(amount))) {
+    return { type: 'amount', value: amount };
+  }
+  if (phone) {
+    return { type: 'phone', value: phone };
+  }
+
   return null;
 }
 

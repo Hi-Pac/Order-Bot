@@ -77,7 +77,7 @@ export class WhatsAppManager {
   private clearAuthFn: (() => Promise<void>) | null = null;
   private groupNameCache = new Map<string, string>();
   private pendingBareMedia = new Map<string, { timer: NodeJS.Timeout; timestamp: number }>();
-  private recentGroupMedia = new Map<string, { payload: MediaDownloadPayload; timestamp: number }>();
+  private recentGroupMedia = new Map<string, Array<{ payload: MediaDownloadPayload; timestamp: number }>>();
   private lastGapBackfillByGroup = new Map<string, number>();
   private maintenanceTimer: NodeJS.Timeout | null = null;
 
@@ -87,8 +87,10 @@ export class WhatsAppManager {
       try {
         // Prune stale recentGroupMedia > 10 minutes
         const cutoff = Date.now() - 10 * 60 * 1000;
-        for (const [k, v] of this.recentGroupMedia.entries()) {
-          if (v.timestamp < cutoff) this.recentGroupMedia.delete(k);
+        for (const [k, list] of this.recentGroupMedia.entries()) {
+          const fresh = list.filter((v) => v.timestamp >= cutoff);
+          if (fresh.length) this.recentGroupMedia.set(k, fresh);
+          else this.recentGroupMedia.delete(k);
         }
         // Flush expired DB-persisted pending Part 1 orders
         if (isBotSupabaseConfigured()) {
@@ -252,6 +254,55 @@ export class WhatsAppManager {
         }
       });
 
+      // Baileys v7 also delivers native WhatsApp Edits & Revokes via `messages.update`!
+      this.sock.ev.on('messages.update', async (updates) => {
+        if (!Array.isArray(updates)) return;
+        for (const upd of updates) {
+          try {
+            const jid = upd.key?.remoteJid || '';
+            if (!jid.endsWith('@g.us')) continue;
+            const settings = await getSettings();
+            const rawMsg = upd.update?.message;
+            const protoMsg = rawMsg?.editedMessage?.message?.protocolMessage || rawMsg?.protocolMessage;
+
+            if (protoMsg?.type === 14 && protoMsg.editedMessage) {
+              const targetId = protoMsg.key?.id || upd.key?.id || '';
+              const edited = unwrapMessageContent(protoMsg.editedMessage) || protoMsg.editedMessage;
+              const newBody =
+                edited?.conversation ||
+                edited?.extendedTextMessage?.text ||
+                edited?.imageMessage?.caption ||
+                edited?.documentMessage?.caption ||
+                '';
+              if (targetId && newBody) {
+                await this.processProtocolEdit({
+                  jid,
+                  targetId,
+                  newBody,
+                  sender: upd.key?.participant || jid,
+                  editTsMs: Date.now(),
+                  isHistory: false,
+                  settings,
+                });
+              }
+            } else if (protoMsg?.type === 0 || upd.update?.messageStubType === 1) {
+              const revokedId = protoMsg?.key?.id || upd.key?.id || '';
+              if (revokedId) {
+                await this.processProtocolDelete({
+                  jid,
+                  revokedId,
+                  actor: upd.key?.participant || jid,
+                  settings,
+                  isHistory: false,
+                });
+              }
+            }
+          } catch (err) {
+            logger.warn({ err }, 'Error handling messages.update');
+          }
+        }
+      });
+
       this.sock.ev.on('messaging-history.set', async ({ messages }) => {
         if (!Array.isArray(messages)) return;
         const settings = await getSettings();
@@ -326,6 +377,147 @@ export class WhatsAppManager {
     };
   }
 
+  private async processProtocolEdit(params: {
+    jid: string;
+    targetId: string;
+    newBody: string;
+    sender: string;
+    editTsMs: number;
+    isHistory: boolean;
+    settings: BotSettings;
+  }): Promise<void> {
+    const { jid, targetId, newBody, sender, editTsMs, isHistory, settings } = params;
+    const isCatchup = isHistory || Date.now() - editTsMs > 120_000;
+    const outsideHours = settings.enable_schedule !== false && !this.isWithinWorkingHours(settings, new Date(editTsMs));
+    const groupName = this.groupNameCache.get(jid) || '';
+
+    const isOrders = jid === settings.orders_group_id || groupName === settings.orders_group_name;
+    const isTransfers = jid === settings.transfers_group_id || groupName.includes('تحويلات');
+
+    if (isOrders && newBody) {
+      const canReply =
+        settings.enable_bot_replies !== false &&
+        settings.enable_orders_bot_replies !== false &&
+        !isCatchup &&
+        !outsideHours;
+      await handleOrderEdit({
+        groupId: jid,
+        targetId,
+        newBody,
+        sender,
+        isCatchup,
+        canReply,
+        sendMessage: async (targetJid, text) => {
+          if (this.sock) await this.sock.sendMessage(targetJid, { text });
+        },
+      });
+    } else if (isTransfers && newBody) {
+      const canReply =
+        settings.enable_bot_replies !== false &&
+        settings.enable_transfers_bot_replies !== false &&
+        !isCatchup &&
+        !outsideHours;
+      const dt = new Date(editTsMs);
+      await handleTransferOrOutflowEdit({
+        groupId: jid,
+        groupName,
+        targetId,
+        newBody,
+        sender,
+        isCatchup,
+        canReply,
+        sendMessage: async (targetJid, text) => {
+          if (this.sock) await this.sock.sendMessage(targetJid, { text });
+        },
+        editTsIso: dt.toISOString(),
+        editDate: formatCairoDate(dt),
+        editTime: formatCairoTime(dt),
+      });
+    }
+  }
+
+  private async processProtocolDelete(params: {
+    jid: string;
+    revokedId: string;
+    actor: string;
+    settings: BotSettings;
+    isHistory: boolean;
+  }): Promise<void> {
+    const { jid, revokedId, actor, settings, isHistory } = params;
+    if (!revokedId) return;
+
+    const groupName = this.groupNameCache.get(jid) || '';
+    if (!this.isRelevantBusinessGroup(jid, groupName, settings)) return;
+
+    // Fetch exact deleted text from our saved bot_messages log!
+    const savedMsg = await db.getMessageById(revokedId).catch(() => null);
+    if (savedMsg?.from_me) return; // Ignore Bot's own messages
+
+    const deletedText = savedMsg?.body || '(لم يُعثر على نص الرسالة في السجل)';
+    const senderName = savedMsg?.sender_name || actor;
+    const resolvedGroupName = savedMsg?.group_name || groupName || 'جروب واتساب';
+
+    const actionsTaken: string[] = [];
+
+    // 1. Pending Part-1 order
+    const pending = await db.getPendingOrderById(revokedId).catch(() => null);
+    if (pending) {
+      await db.deletePendingOrder(revokedId).catch(() => {});
+      actionsTaken.push('تم حذف طلبية مؤقتة (Part 1 لم تكتمل بعد)');
+    }
+
+    // 2. Saved Order (Part 1 deleted -> auto-cancel per policy; Part 2 only -> keep order & note!)
+    const existingOrder = await db.findOrderByMessageId(revokedId).catch(() => null);
+    if (existingOrder) {
+      if (existingOrder.part1_msg_id === revokedId && existingOrder.status !== 'ملغي') {
+        await db.updateOrder(existingOrder.id, { status: 'ملغي', is_edited: true });
+        actionsTaken.push(`تم إلغاء الطلبية ${existingOrder.id} (${existingOrder.customer_name}) تلقائياً بسبب حذف رسالتها`);
+      } else if (existingOrder.part2_msg_id === revokedId) {
+        actionsTaken.push(`حذف الموظف رسالة التحصيل (Part 2) للطلبية ${existingOrder.id} — تم الإبقاء على الطلبية بانتظار التعديل`);
+      }
+    }
+
+    // 3. Saved Transfer or Outflow -> NEVER auto-delete financial records! Keep safe & alert owner.
+    const existingTrf = await db.findTransferByMessageId(revokedId).catch(() => null);
+    if (existingTrf) {
+      actionsTaken.push(`الرسالة تخص التحويل ${existingTrf.id} (${existingTrf.customer_name} — ${existingTrf.amount} ج.م) — تم الاحتفاظ بالسجل المالي لحين مراجعتك`);
+    }
+    const existingOut = await db.findOutflowByMessageId(revokedId).catch(() => null);
+    if (existingOut) {
+      actionsTaken.push(`الرسالة تخص المنصرف ${existingOut.id} (${existingOut.amount} ج.م) — تم الاحتفاظ بالسجل المالي لحين مراجعتك`);
+    }
+
+    if (isHistory) return;
+
+    const warningText =
+      `⚠️ *تنبيه هام: يُمنع حذف أي رسالة في الجروب!*\n` +
+      `━━━━━━━━━━━━━━━━━\n` +
+      `📌 لتعديل أو إلغاء أي طلبية أو تحويل، يُرجى عدم حذف الرسالة أبداً، والاكتفاء بعمل *رد (Reply)* على الرسالة الأصلية أو على رسالة تأكيد البوت وكتابة:\n` +
+      `• \`تعديل\` + البيان الجديد (مثال: \`تعديل 540\` أو \`تعديل الهاتف 010...\`)\n` +
+      `• أو \`إلغاء\` لإلغاء الحركة.`;
+
+    const reasonLines = [
+      `الموظف (${senderName}) مسح رسالة من جروب "${resolvedGroupName}"`,
+      ...(actionsTaken.length ? actionsTaken : ['الرسالة لم تكن مرتبطة بسجل معتمد']),
+    ];
+
+    await requestEmployeeWarningApproval({
+      kind: 'deleted_message_warning',
+      groupId: jid,
+      groupName: resolvedGroupName,
+      senderName,
+      rawMessage: deletedText,
+      detectedReason: reasonLines.join(' • '),
+      proposedReply: warningText,
+      sendDirectly: async () => {
+        const within = settings.enable_schedule === false || this.isWithinWorkingHours(settings, new Date());
+        if (this.sock && this.status === 'CONNECTED' && settings.enable_bot_replies !== false && within) {
+          await this.sock.sendMessage(jid, { text: warningText });
+        }
+      },
+    });
+  }
+
   private async handleBaileysMessage(m: proto.IWebMessageInfo, isHistory = false): Promise<void> {
     if (!m.message) return;
     const jid = m.key?.remoteJid || '';
@@ -336,64 +528,37 @@ export class WhatsAppManager {
 
     const settings = await getSettings();
 
-    // 1. Handle Message Edits (Protocol Type 14) — NOW recorded silently even outside working hours!
-    if (mc.protocolMessage?.type === 14) {
-      const edited = mc.protocolMessage.editedMessage;
+    // 1. Handle Message Edits (Protocol Type 14 — handles BOTH Baileys v7 `editedMessage` wrapper & direct `protocolMessage`!)
+    const rawProto = m.message.editedMessage?.message?.protocolMessage || mc.protocolMessage;
+    if (rawProto?.type === 14) {
+      const editedRaw = rawProto.editedMessage;
+      const edited = (editedRaw ? unwrapMessageContent(editedRaw) : null) || editedRaw;
       const newBody =
-        edited?.conversation || edited?.extendedTextMessage?.text || edited?.imageMessage?.caption || '';
-      const targetId = mc.protocolMessage.key?.id || '';
+        edited?.conversation ||
+        edited?.extendedTextMessage?.text ||
+        edited?.imageMessage?.caption ||
+        edited?.documentMessage?.caption ||
+        '';
+      const targetId = rawProto.key?.id || '';
       const sender = m.key?.participant || jid;
       const editTsMs = extractTimestampSec(m.messageTimestamp) * 1000 || Date.now();
-      const isCatchup = isHistory || Date.now() - editTsMs > 120_000;
-      const outsideHours = settings.enable_schedule !== false && !this.isWithinWorkingHours(settings, new Date(editTsMs));
-      const groupName = this.groupNameCache.get(jid) || '';
-
-      const isOrders = jid === settings.orders_group_id || groupName === settings.orders_group_name;
-      const isTransfers = jid === settings.transfers_group_id || groupName.includes('تحويلات');
-
-      if (isOrders && newBody) {
-        const canReply =
-          settings.enable_bot_replies !== false &&
-          settings.enable_orders_bot_replies !== false &&
-          !isCatchup &&
-          !outsideHours;
-        await handleOrderEdit({
-          groupId: jid,
-          targetId,
-          newBody,
-          sender,
-          isCatchup,
-          canReply,
-          sendMessage: async (targetJid, text) => {
-            if (this.sock) await this.sock.sendMessage(targetJid, { text });
-          },
-        });
-      } else if (isTransfers && newBody) {
-        const dt = new Date(editTsMs);
-        await handleTransferOrOutflowEdit({
-          groupId: jid,
-          groupName,
-          targetId,
-          newBody,
-          sender,
-          isCatchup,
-          editTsIso: dt.toISOString(),
-          editDate: formatCairoDate(dt),
-          editTime: formatCairoTime(dt),
-        });
+      if (targetId && newBody) {
+        await this.processProtocolEdit({ jid, targetId, newBody, sender, editTsMs, isHistory, settings });
       }
       return;
     }
 
-    // 2. Handle Deletions / Revokes (Protocol Type 0)
-    if (mc.protocolMessage?.type === 0) {
-      const revokedId = mc.protocolMessage.key?.id;
+    // 2. Handle Deletions / Revokes (Protocol Type 0) -> auto-cancel Part-1 order + Telegram HITL warning with exact deleted text!
+    if (rawProto?.type === 0) {
+      const revokedId = rawProto.key?.id;
       if (revokedId) {
-        await db.deletePendingOrder(revokedId).catch(() => {});
-        const existing = await db.findOrderByMessageId(revokedId);
-        if (existing && !existing.is_complete) {
-          await db.deleteOrder(existing.id);
-        }
+        await this.processProtocolDelete({
+          jid,
+          revokedId,
+          actor: m.pushName || m.key?.participant || jid,
+          settings,
+          isHistory,
+        });
       }
       return;
     }
@@ -452,10 +617,12 @@ export class WhatsAppManager {
       return;
     }
 
-    // 3b. Bare Media (Image/PDF without text) in Transfers Group -> 2-min grace period + async Vision
+    // 3b. Bare Media (Image/PDF without text) in Transfers Group -> support multi-photo albums + 2-min grace period
     if (isTransfersGroup && hasMedia && body.length < 3 && !fromMe && !isHistory) {
       if (mediaPayload) {
-        this.recentGroupMedia.set(sender, { payload: mediaPayload, timestamp: Date.now() });
+        const existingList = (this.recentGroupMedia.get(sender) || []).filter((x) => Date.now() - x.timestamp <= 5 * 60 * 1000);
+        existingList.push({ payload: mediaPayload, timestamp: Date.now() });
+        this.recentGroupMedia.set(sender, existingList.slice(-4));
       }
       const existingTimer = this.pendingBareMedia.get(sender);
       if (existingTimer) clearTimeout(existingTimer.timer);
@@ -597,15 +764,30 @@ export class WhatsAppManager {
       return;
     }
 
-    // Attach recently sent bare receipt image (within 5 min) if text arrived separately
+    // Attach ALL recently sent bare receipt images/album (within 5 min) if text arrived separately
     let effectiveMedia = mediaPayload;
-    if (!effectiveMedia && this.recentGroupMedia.has(sender)) {
-      const rec = this.recentGroupMedia.get(sender)!;
-      if (Date.now() - rec.timestamp <= 5 * 60 * 1000) {
-        effectiveMedia = rec.payload;
-        this.recentGroupMedia.delete(sender);
+    let extraMediaPayloads: MediaDownloadPayload[] = [];
+    if (this.recentGroupMedia.has(sender)) {
+      const freshList = (this.recentGroupMedia.get(sender) || []).filter((x) => Date.now() - x.timestamp <= 5 * 60 * 1000);
+      this.recentGroupMedia.delete(sender);
+      if (freshList.length > 0) {
+        if (!effectiveMedia) {
+          effectiveMedia = freshList[0].payload;
+          extraMediaPayloads = freshList.slice(1).map((x) => x.payload);
+        } else {
+          extraMediaPayloads = freshList.map((x) => x.payload);
+        }
       }
     }
+
+    const trfCtxInfo =
+      mc.extendedTextMessage?.contextInfo || mc.imageMessage?.contextInfo || mc.documentMessage?.contextInfo;
+    const trfQuotedStanzaId = trfCtxInfo?.stanzaId || '';
+    const trfQuotedText =
+      trfCtxInfo?.quotedMessage?.conversation ||
+      trfCtxInfo?.quotedMessage?.extendedTextMessage?.text ||
+      trfCtxInfo?.quotedMessage?.imageMessage?.caption ||
+      '';
 
     // Route 2: Transfers Group
     if (isTransfersGroup) {
@@ -621,6 +803,9 @@ export class WhatsAppManager {
         messageTime,
         hasMedia: hasMedia || Boolean(effectiveMedia),
         mediaPayload: effectiveMedia,
+        extraMediaPayloads,
+        quotedStanzaId: trfQuotedStanzaId,
+        quotedText: trfQuotedText,
         isHistory,
         enableTransfersReplies,
         settings,
@@ -643,6 +828,9 @@ export class WhatsAppManager {
         messageTime,
         hasMedia,
         mediaPayload,
+        extraMediaPayloads,
+        quotedStanzaId: trfQuotedStanzaId,
+        quotedText: trfQuotedText,
         isHistory,
         enableTransfersReplies: false,
         settings,

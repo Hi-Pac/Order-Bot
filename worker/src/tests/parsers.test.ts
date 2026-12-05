@@ -9,6 +9,7 @@ import {
 import {
   parseExportedChat,
   parseFactoryOutflow,
+  parseQuickTransferCommand,
   parseUnifiedTransfer,
 } from '../parsers/transfer-parser';
 
@@ -43,10 +44,29 @@ test('isOrderPart2 detects Eastern Arabic digits without phone number', () => {
   assert.equal(isOrderPart2('شكراً يا هندسة'), false);
 });
 
-test('Quick order commands support Arabic-Indic digits', () => {
+test('Quick order commands support Arabic-Indic digits, arrows, multi-field edits, and cancellations', () => {
   assert.deepEqual(parseQuickOrderCommand('تعديل التحصيل ٤٥٠٠'), { type: 'amount', value: 4500 });
   assert.deepEqual(parseQuickOrderCommand('تعديل الهاتف ٠١٠١٢٣٤٥٦٧٨'), { type: 'phone', value: '01012345678' });
+  assert.deepEqual(parseQuickOrderCommand('⬅️تعديل\nالتحصيل 310\n01006220946'), {
+    type: 'multi',
+    amount: 310,
+    phone: '01006220946',
+  });
   assert.deepEqual(parseQuickOrderCommand('إلغاء الطلب'), { type: 'cancel' });
+  assert.deepEqual(parseQuickOrderCommand('لاغي'), { type: 'cancel' });
+});
+
+test('Quick transfer commands parse amount, channel, customer, and cancel replies accurately', () => {
+  assert.deepEqual(parseQuickTransferCommand('تعديل\n540'), { type: 'edit', amount: 540 });
+  assert.deepEqual(parseQuickTransferCommand('تعديل المبلغ ٥٤٠'), { type: 'edit', amount: 540 });
+  const chEdit = parseQuickTransferCommand('تعديل الحساب فودافون 2');
+  assert.equal(chEdit?.type, 'edit');
+  if (chEdit?.type === 'edit') {
+    assert.equal(chEdit.recipient, 'فودافون 2');
+    assert.equal(chEdit.methodKey, 'فودافون2');
+  }
+  assert.deepEqual(parseQuickTransferCommand('إلغاء التحويل'), { type: 'cancel' });
+  assert.equal(parseQuickTransferCommand('وارد\nعميل\nفودافون 1\n500\nالمكتب\nتحصيل'), null);
 });
 
 test('Unified strict transfer parser handles labeled and bare formats + smart routing', () => {

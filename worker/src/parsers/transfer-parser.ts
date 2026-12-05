@@ -572,6 +572,124 @@ export function parseFactoryOutflow(text: string, sender: string, senderName: st
   return { amount, type, beneficiary, channel, notes: text };
 }
 
+export type QuickTransferCommand =
+  | { type: 'cancel' }
+  | {
+      type: 'edit';
+      amount?: number;
+      method?: string;
+      methodKey?: string;
+      recipient?: string;
+      accountType?: string;
+      channel?: string;
+      customerName?: string;
+    }
+  | null;
+
+/**
+ * Parses employee quick-edit replies in the Transfers / Factory group, e.g.:
+ * - "تعديل\n540" or "تعديل 540" or "تعديل المبلغ 540"
+ * - "تعديل الحساب فودافون 2" or "تعديل الطريقة انستا"
+ * - "تعديل العميل محمد أحمد"
+ * - "إلغاء" / "إلغاء التحويل" / "لاغي"
+ */
+export function parseQuickTransferCommand(body: string): QuickTransferCommand {
+  const norm = normalizeArabicDigits(cleanText(body))
+    .replace(/^[\u2B05\u25C0\uFE0F⬅◀•\-*📌✏️🚫\s]+/gu, '')
+    .trim();
+  if (!norm) return null;
+
+  if (/^(?:إلغاء|الغاء|لاغي|لاغى|ملغي|ملغى)(?:\s*(?:التحويل|الحركة|الحركه|المنصرف))?$/i.test(norm)) {
+    return { type: 'cancel' };
+  }
+
+  if (!/^(?:تعديل|تغيير|تحديث)(?:\s|[:/\-\n]|$)/i.test(norm)) return null;
+
+  const rest = norm.replace(/^(?:تعديل|تغيير|تحديث)\s*[:/\-\n]*\s*/i, '').trim();
+  if (!rest) return null;
+
+  // Guard: if employee pasted a full 4+ line structured transfer under "تعديل", let full parser handle it
+  const lines = rest
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length >= 4 && /^(?:وارد|صادر|منصرف)/i.test(lines[0])) {
+    return null;
+  }
+
+  const patch: {
+    type: 'edit';
+    amount?: number;
+    method?: string;
+    methodKey?: string;
+    recipient?: string;
+    accountType?: string;
+    channel?: string;
+    customerName?: string;
+  } = { type: 'edit' };
+
+  // 1. Customer/Sender edit
+  const custMatch = rest.match(/^(?:العميل|الراسل|الاسم|اسم\s*العميل)\s*[:/\-\s]+(.+)$/im);
+  if (custMatch && custMatch[1].trim().length >= 2) {
+    patch.customerName = custMatch[1].trim();
+  }
+
+  // 2. Amount edit (ignore Egyptian phone numbers 01xxxxxxxxx)
+  const restNoPhones = rest.replace(/01[0125]\d{8}/g, ' ');
+  const amtMatch =
+    restNoPhones.match(/(?:المبلغ|القيمة|مبلغ)\s*[:/\-\s]*(\d+(?:,\d{3})*(?:\.\d+)?)/i) ||
+    restNoPhones.match(/(?:^|\n)\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:ج|جنيه|ج\.م)?(?:\s|$)/);
+  if (amtMatch) {
+    const val = parseFloat(amtMatch[1].replace(/,/g, ''));
+    if (!Number.isNaN(val) && val > 0 && val < 10_000_000) {
+      patch.amount = val;
+    }
+  }
+
+  // 3. Payment Method / Account / Recipient edit
+  const lower = rest.toLowerCase();
+  const matchedMethod = matchPaymentMethod(rest, false);
+  if (matchedMethod) {
+    patch.method = matchedMethod.display;
+    patch.methodKey = matchedMethod.canonical;
+    if (matchedMethod.canonical === 'فودافون1') {
+      patch.recipient = 'فودافون 1';
+      patch.channel = 'فودافون كاش - خط 1';
+      patch.accountType = 'محفظة_المكتب_1';
+    } else if (matchedMethod.canonical === 'فودافون2') {
+      patch.recipient = 'فودافون 2';
+      patch.channel = 'فودافون كاش - خط 2';
+      patch.accountType = 'محفظة_المكتب_2';
+    } else if (matchedMethod.canonical === 'بنكي') {
+      patch.recipient = 'المصنع';
+      patch.channel = 'تحويل بنكي مباشر للمصنع';
+      patch.accountType = 'مصنع';
+    }
+  }
+
+  if (lower.includes('أبو العز') || lower.includes('ابو العز') || lower.includes('01099009123')) {
+    patch.recipient = 'أ/ محمد أبو العز';
+    patch.channel = 'أ/ محمد أبو العز';
+    patch.accountType = 'محمد_ابوالعز';
+  } else if (lower.includes('محمد عادل') || lower.includes('01007700721') || lower.includes('01019800238')) {
+    patch.recipient = 'أ/ محمد عادل';
+    patch.channel = 'أ/ محمد عادل';
+    patch.accountType = 'محمد_عادل';
+  } else if (!patch.recipient && (lower.includes('محفظة المكتب') || lower.includes('المكتب'))) {
+    patch.recipient = 'محفظة المكتب';
+    patch.channel = 'فودافون كاش';
+    patch.accountType = 'محفظة_المكتب';
+  } else if (!patch.recipient && lower.includes('المصنع')) {
+    patch.recipient = 'المصنع';
+    patch.accountType = 'مصنع';
+  }
+
+  if (patch.amount || patch.method || patch.recipient || patch.customerName) {
+    return patch;
+  }
+  return null;
+}
+
 export function normalizeToDDMMYYYY(dateStr: string): string {
   const s = normalizeArabicDigits(dateStr || '')
     .replace(/[\u200e\u200f\u202a-\u202e]/g, '')

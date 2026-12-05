@@ -1,10 +1,12 @@
 import { isGeminiConfigured } from '../config/env';
 import { logger } from '../lib/logger';
+import { sendRecordEditTelegramAlert } from '../lib/notifier';
 import { backgroundQueue } from '../lib/queue';
 import {
   isSummaryTransferMessage,
   parseFactoryOutflow,
   parseLegacyTransfer,
+  parseQuickTransferCommand,
   parseUnifiedTransfer,
 } from '../parsers/transfer-parser';
 import { db } from '../repositories/db';
@@ -31,6 +33,9 @@ export interface TransferMessageContext {
   messageTime: string;
   hasMedia: boolean;
   mediaPayload: MediaDownloadPayload | null;
+  extraMediaPayloads?: MediaDownloadPayload[];
+  quotedStanzaId?: string;
+  quotedText?: string;
   isHistory: boolean;
   enableTransfersReplies: boolean;
   settings: BotSettings;
@@ -49,8 +54,9 @@ export function isTransfersBotNotice(body: string): boolean {
   );
 }
 
-function enqueueVisionAudit(
-  media: MediaDownloadPayload | null,
+function enqueueVisionAudits(
+  primary: MediaDownloadPayload | null,
+  extras: MediaDownloadPayload[] | undefined,
   meta: {
     linkedRecordId: string;
     linkedRecordType: string;
@@ -61,21 +67,30 @@ function enqueueVisionAudit(
     textData: { amount?: number; method?: string; channel?: string; recipient?: string; customerName?: string };
   }
 ): void {
-  if (!media || !isGeminiConfigured()) return;
-  backgroundQueue.enqueue(`vision:${meta.linkedRecordType}:${meta.linkedRecordId || media.msgId}`, async () => {
-    const buffer = await media.downloadBuffer();
-    if (!buffer || !buffer.length) return;
-    const saved = await runVisionAuditPipeline({
-      buffer,
-      mimeType: media.mimeType,
-      msgId: media.msgId,
-      ...meta,
+  const list: MediaDownloadPayload[] = [];
+  if (primary) list.push(primary);
+  if (Array.isArray(extras)) {
+    for (const ex of extras) {
+      if (ex && !list.some((x) => x.msgId && x.msgId === ex.msgId)) list.push(ex);
+    }
+  }
+  if (!list.length || !isGeminiConfigured()) return;
+  for (const media of list) {
+    backgroundQueue.enqueue(`vision:${meta.linkedRecordType}:${meta.linkedRecordId || media.msgId}:${media.msgId}`, async () => {
+      const buffer = await media.downloadBuffer();
+      if (!buffer || !buffer.length) return;
+      const saved = await runVisionAuditPipeline({
+        buffer,
+        mimeType: media.mimeType,
+        msgId: media.msgId,
+        ...meta,
+      });
+      logger.info(
+        { auditId: saved.id, status: saved.audit_status, amount: saved.vision?.amount },
+        'Completed async Gemini Vision receipt audit'
+      );
     });
-    logger.info(
-      { auditId: saved.id, status: saved.audit_status, amount: saved.vision?.amount },
-      'Completed async Gemini Vision receipt audit'
-    );
-  });
+  }
 }
 
 function resolveOutflowChannelAndType(
@@ -120,6 +135,183 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
   if (isTransfersBotNotice(ctx.body)) return;
   if (isSummaryTransferMessage(ctx.body)) return;
 
+  // Quick Edit / Cancel Reply Commands (STRICT: MUST Reply/Quote original transfer or Bot confirmation!)
+  const quickCmd = parseQuickTransferCommand(ctx.body);
+  if (quickCmd && !ctx.isHistory) {
+    let targetTrf = null as Awaited<ReturnType<typeof db.getTransferById>>;
+    let targetOut = null as Awaited<ReturnType<typeof db.getOutflowById>>;
+
+    if (ctx.quotedText) {
+      const mIn = ctx.quotedText.match(/IN-[A-Z0-9-]+/);
+      const mOut = ctx.quotedText.match(/OUT-[A-Z0-9-]+/);
+      if (mIn) targetTrf = await db.getTransferById(mIn[0]);
+      else if (mOut) targetOut = await db.getOutflowById(mOut[0]);
+    }
+    if (!targetTrf && !targetOut && ctx.quotedStanzaId) {
+      targetTrf = await db.findTransferByMessageId(ctx.quotedStanzaId);
+      if (!targetTrf) targetOut = await db.findOutflowByMessageId(ctx.quotedStanzaId);
+    }
+
+    if (!targetTrf && !targetOut) {
+      if (ctx.enableTransfersReplies) {
+        const guidance =
+          `⚠️ *تنبيه: لم يتم تنفيذ التعديل/الإلغاء*\n` +
+          `━━━━━━━━━━━━━━━━━\n` +
+          `📌 لتعديل أو إلغاء أي تحويل بدقة، يُرجى عمل *رد (Reply)* على رسالة التحويل الأصلية أو على رسالة تأكيد البوت ثم كتابة التعديل (مثال: \`تعديل 540\` أو \`إلغاء\`).`;
+        await requestEmployeeWarningApproval({
+          kind: 'edit_missing_reply_warning',
+          groupId: ctx.groupId,
+          groupName: ctx.groupName || 'تحويلات وسط الدلتا',
+          senderName: ctx.contactName || ctx.sender,
+          rawMessage: ctx.body,
+          detectedReason: 'أمر تعديل/إلغاء تحويل بدون عمل Reply على رسالة التحويل أو رد البوت',
+          proposedReply: guidance,
+          sendDirectly: async () => {
+            await ctx.reply(guidance);
+          },
+        });
+      }
+      return;
+    }
+
+    const editTimeAr = new Date().toLocaleTimeString('ar-EG', {
+      timeZone: 'Africa/Cairo',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+
+    if (targetTrf) {
+      const history = [...(targetTrf.edit_history || []), { time: editTimeAr, new: ctx.body }];
+      if (quickCmd.type === 'cancel') {
+        await db.updateTransfer(targetTrf.id, {
+          status: 'ملغي',
+          is_edited: true,
+          edited_at: editTimeAr,
+          edit_history: history,
+        });
+        if (ctx.enableTransfersReplies) {
+          await ctx.reply(
+            `🚫 *تم إلغاء التحويل*\n━━━━━━━━━━━━━━━━━\n📌 *الكود:* \`${targetTrf.id}\`\n👤 *الراسل:* ${targetTrf.customer_name}\n💰 *المبلغ:* ${Number(targetTrf.amount).toLocaleString('ar-EG')} ج.م`
+          );
+        }
+        void sendRecordEditTelegramAlert({
+          recordType: 'transfer',
+          recordId: targetTrf.id,
+          customerName: targetTrf.customer_name,
+          senderName: ctx.contactName || ctx.sender,
+          groupName: ctx.groupName || 'تحويلات وسط الدلتا',
+          actionLabel: '🚫 <b>إلغاء تحويل بواسطة موظف</b>',
+          changes: [`الحالة: ${targetTrf.status} ← ملغي`, `المبلغ: ${Number(targetTrf.amount).toLocaleString('en-US')} ج.م`],
+        });
+        return;
+      }
+
+      const changes: string[] = [];
+      const patch: Record<string, unknown> = {
+        is_edited: true,
+        edited_at: editTimeAr,
+        edit_history: history,
+      };
+      if (quickCmd.amount && quickCmd.amount !== Number(targetTrf.amount)) {
+        changes.push(`المبلغ: ${Number(targetTrf.amount).toLocaleString('en-US')} ← ${quickCmd.amount.toLocaleString('en-US')} ج.م`);
+        patch.amount = quickCmd.amount;
+      }
+      if (quickCmd.customerName && quickCmd.customerName !== targetTrf.customer_name) {
+        changes.push(`العميل: ${targetTrf.customer_name} ← ${quickCmd.customerName}`);
+        patch.customer_name = quickCmd.customerName;
+      }
+      if (quickCmd.method && quickCmd.method !== targetTrf.method) {
+        changes.push(`طريقة الدفع: ${targetTrf.method} ← ${quickCmd.method}`);
+        patch.method = quickCmd.method;
+        if (quickCmd.methodKey) patch.method_key = quickCmd.methodKey;
+      }
+      if (quickCmd.recipient && quickCmd.recipient !== targetTrf.recipient) {
+        changes.push(`المستلم: ${targetTrf.recipient} ← ${quickCmd.recipient}`);
+        patch.recipient = quickCmd.recipient;
+        if (quickCmd.channel) patch.channel = quickCmd.channel;
+        if (quickCmd.accountType) patch.account_type = quickCmd.accountType;
+      }
+
+      const updated = await db.updateTransfer(targetTrf.id, patch);
+      if (updated && ctx.enableTransfersReplies) {
+        await ctx.reply(
+          `✏️ *تم تعديل التحويل بنجاح*\n` +
+            `━━━━━━━━━━━━━━━━━\n` +
+            `📌 *الكود:* \`${updated.id}\`\n` +
+            `👤 *الراسل:* ${updated.customer_name}\n` +
+            (changes.length ? changes.map((c) => `🔄 ${c}`).join('\n') : `💰 *المبلغ:* ${Number(updated.amount).toLocaleString('ar-EG')} ج.م`)
+        );
+      }
+      void sendRecordEditTelegramAlert({
+        recordType: 'transfer',
+        recordId: targetTrf.id,
+        customerName: (patch.customer_name as string) || targetTrf.customer_name,
+        senderName: ctx.contactName || ctx.sender,
+        groupName: ctx.groupName || 'تحويلات وسط الدلتا',
+        changes: changes.length ? changes : [`تحديث: ${ctx.body}`],
+      });
+      return;
+    }
+
+    if (targetOut) {
+      const history = [...(targetOut.edit_history || []), { time: editTimeAr, new: ctx.body }];
+      if (quickCmd.type === 'cancel') {
+        await db.updateOutflow(targetOut.id, {
+          notes: `[ملغي] ${targetOut.notes || ''}`.trim(),
+          amount: 0,
+          is_edited: true,
+          edited_at: editTimeAr,
+          edit_history: history,
+        });
+        if (ctx.enableTransfersReplies) {
+          await ctx.reply(`🚫 *تم إلغاء المنصرف*\n━━━━━━━━━━━━━━━━━\n📌 *الكود:* \`${targetOut.id}\`\n📤 *المستفيد:* ${targetOut.beneficiary}`);
+        }
+        void sendRecordEditTelegramAlert({
+          recordType: 'outflow',
+          recordId: targetOut.id,
+          customerName: targetOut.beneficiary,
+          senderName: ctx.contactName || ctx.sender,
+          groupName: ctx.groupName || 'تحويلات وسط الدلتا',
+          actionLabel: '🚫 <b>إلغاء منصرف بواسطة موظف</b>',
+          changes: [`المبلغ: ${Number(targetOut.amount).toLocaleString('en-US')} ← 0 ج.م (ملغي)`],
+        });
+        return;
+      }
+
+      const changes: string[] = [];
+      const patch: Record<string, unknown> = {
+        is_edited: true,
+        edited_at: editTimeAr,
+        edit_history: history,
+      };
+      if (quickCmd.amount && quickCmd.amount !== Number(targetOut.amount)) {
+        changes.push(`المبلغ: ${Number(targetOut.amount).toLocaleString('en-US')} ← ${quickCmd.amount.toLocaleString('en-US')} ج.م`);
+        patch.amount = quickCmd.amount;
+      }
+      if (quickCmd.channel && quickCmd.channel !== targetOut.channel) {
+        changes.push(`القناة: ${targetOut.channel} ← ${quickCmd.channel}`);
+        patch.channel = quickCmd.channel;
+      }
+      const updated = await db.updateOutflow(targetOut.id, patch);
+      if (updated && ctx.enableTransfersReplies) {
+        await ctx.reply(
+          `✏️ *تم تعديل المنصرف بنجاح*\n━━━━━━━━━━━━━━━━━\n📌 *الكود:* \`${updated.id}\`\n📤 *المستفيد:* ${updated.beneficiary}\n` +
+            (changes.length ? changes.map((c) => `🔄 ${c}`).join('\n') : `💰 *المبلغ:* ${Number(updated.amount).toLocaleString('ar-EG')} ج.م`)
+        );
+      }
+      void sendRecordEditTelegramAlert({
+        recordType: 'outflow',
+        recordId: targetOut.id,
+        customerName: targetOut.beneficiary,
+        senderName: ctx.contactName || ctx.sender,
+        groupName: ctx.groupName || 'تحويلات وسط الدلتا',
+        changes: changes.length ? changes : [`تحديث: ${ctx.body}`],
+      });
+      return;
+    }
+  }
+
   if (ctx.msgId) {
     const [existingTrf, existingOut] = await Promise.all([
       db.findTransferByMessageId(ctx.msgId),
@@ -163,7 +355,7 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
       });
 
       if (!ctx.isHistory) {
-        enqueueVisionAudit(ctx.mediaPayload, {
+        enqueueVisionAudits(ctx.mediaPayload, ctx.extraMediaPayloads, {
           linkedRecordId: saved.id,
           linkedRecordType: 'outflow',
           senderName: ctx.contactName,
@@ -226,7 +418,7 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
     });
 
     if (!ctx.isHistory) {
-      enqueueVisionAudit(ctx.mediaPayload, {
+      enqueueVisionAudits(ctx.mediaPayload, ctx.extraMediaPayloads, {
         linkedRecordId: saved.id,
         linkedRecordType: 'transfer',
         senderName: ctx.contactName,
@@ -352,7 +544,7 @@ export async function handleFactoryGroupMessage(ctx: TransferMessageContext): Pr
 
   // NEW in V2: Gemini Vision audit enabled for Factory group receipts too!
   if (!ctx.isHistory) {
-    enqueueVisionAudit(ctx.mediaPayload, {
+    enqueueVisionAudits(ctx.mediaPayload, ctx.extraMediaPayloads, {
       linkedRecordId: saved.id,
       linkedRecordType: 'outflow',
       senderName: ctx.contactName,
@@ -380,11 +572,13 @@ export async function handleTransferOrOutflowEdit(params: {
   newBody: string;
   sender: string;
   isCatchup: boolean;
+  canReply?: boolean;
+  sendMessage?: (jid: string, text: string) => Promise<void>;
   editTsIso: string;
   editDate: string;
   editTime: string;
 }): Promise<void> {
-  const { groupId, groupName, targetId, newBody, sender, isCatchup, editTsIso, editDate, editTime } = params;
+  const { groupId, groupName, targetId, newBody, sender, isCatchup, canReply, sendMessage, editTsIso, editDate, editTime } = params;
   const editTimeAr = new Date().toLocaleTimeString('ar-EG', {
     timeZone: 'Africa/Cairo',
     hour: '2-digit',
@@ -399,6 +593,7 @@ export async function handleTransferOrOutflowEdit(params: {
   if (existingOutflow) {
     if (parsedU.isValid && parsedU.amount > 0) {
       const { finalChannel, finalType } = resolveOutflowChannelAndType(parsedU, sender, sender, newBody);
+      const oldAmt = Number(existingOutflow.amount) || 0;
       await db.updateOutflow(existingOutflow.id, {
         amount: parsedU.amount,
         beneficiary: parsedU.beneficiary || existingOutflow.beneficiary,
@@ -412,20 +607,36 @@ export async function handleTransferOrOutflowEdit(params: {
         edit_history: [...(existingOutflow.edit_history || []), { time: editTimeAr, new: newBody }],
       });
       logger.info({ id: existingOutflow.id }, 'Updated outflow via WhatsApp edit');
+      const changes = oldAmt !== parsedU.amount ? [`المبلغ: ${oldAmt.toLocaleString('en-US')} ← ${parsedU.amount.toLocaleString('en-US')} ج.م`] : ['تعديل بيانات المنصرف'];
+      if (!isCatchup) {
+        void sendRecordEditTelegramAlert({
+          recordType: 'outflow',
+          recordId: existingOutflow.id,
+          customerName: parsedU.beneficiary || existingOutflow.beneficiary,
+          senderName: sender,
+          groupName: groupName || 'تحويلات وسط الدلتا',
+          changes,
+        });
+      }
+      if (canReply && sendMessage) {
+        await sendMessage(
+          groupId,
+          `✏️ *تم تحديث المنصرف (تعديل)*\n━━━━━━━━━━━━━━━━━\n📌 *الكود:* \`${existingOutflow.id}\`\n${changes.map((c) => `🔄 ${c}`).join('\n')}`
+        );
+      }
     }
     return;
   }
 
-  // 2. Check if edited message is an existing TRANSFER
-  let existingTrf = await db.findTransferByMessageId(targetId);
-  if (!existingTrf && !isCatchup) {
-    existingTrf = await db.findRecentTransferBySender(sender, 60);
-  }
+  // 2. Check if edited message is an existing TRANSFER (by exact message ID!)
+  const existingTrf = await db.findTransferByMessageId(targetId);
   if (existingTrf) {
     const reParsed = parsedU.isValid ? parsedU : parseLegacyTransfer(newBody);
+    const oldAmt = Number(existingTrf.amount) || 0;
+    const newAmt = reParsed.amount > 0 ? reParsed.amount : oldAmt;
     await db.updateTransfer(existingTrf.id, {
       customer_name: reParsed.customerName || existingTrf.customer_name,
-      amount: reParsed.amount > 0 ? reParsed.amount : existingTrf.amount,
+      amount: newAmt,
       method: reParsed.method || existingTrf.method,
       recipient: reParsed.recipient || existingTrf.recipient,
       channel: reParsed.channel || existingTrf.channel,
@@ -436,6 +647,26 @@ export async function handleTransferOrOutflowEdit(params: {
       edit_history: [...(existingTrf.edit_history || []), { time: editTimeAr, new: newBody }],
     });
     logger.info({ id: existingTrf.id }, 'Updated transfer via WhatsApp edit');
+    const changes: string[] = [];
+    if (newAmt !== oldAmt) changes.push(`المبلغ: ${oldAmt.toLocaleString('en-US')} ← ${newAmt.toLocaleString('en-US')} ج.م`);
+    if (reParsed.recipient && reParsed.recipient !== existingTrf.recipient) changes.push(`المستلم: ${existingTrf.recipient} ← ${reParsed.recipient}`);
+    if (!isCatchup) {
+      void sendRecordEditTelegramAlert({
+        recordType: 'transfer',
+        recordId: existingTrf.id,
+        customerName: reParsed.customerName || existingTrf.customer_name,
+        senderName: sender,
+        groupName: groupName || 'تحويلات وسط الدلتا',
+        changes: changes.length ? changes : ['تعديل نص رسالة التحويل على واتساب'],
+      });
+    }
+    if (canReply && sendMessage) {
+      await sendMessage(
+        groupId,
+        `✏️ *تم تحديث التحويل (تعديل)*\n━━━━━━━━━━━━━━━━━\n📌 *الكود:* \`${existingTrf.id}\`\n👤 *الراسل:* ${reParsed.customerName || existingTrf.customer_name}\n` +
+          (changes.length ? changes.map((c) => `🔄 ${c}`).join('\n') : `💰 *المبلغ:* ${newAmt.toLocaleString('ar-EG')} ج.م`)
+      );
+    }
     return;
   }
 

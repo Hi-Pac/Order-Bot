@@ -171,3 +171,36 @@ export async function sendAuditSummaryTelegramAlert(report: {
 
   return sendTelegramAlert(lines.join('\n'));
 }
+
+export async function sendRecordEditTelegramAlert(params: {
+  recordType: 'order' | 'transfer' | 'outflow';
+  recordId: string;
+  customerName: string;
+  senderName: string;
+  groupName: string;
+  changes: string[];
+  actionLabel?: string;
+}): Promise<void> {
+  const icon = params.recordType === 'order' ? '📦' : params.recordType === 'transfer' ? '💸' : '📤';
+  const typeAr = params.recordType === 'order' ? 'طلبية' : params.recordType === 'transfer' ? 'تحويل' : 'منصرف';
+  const title = params.actionLabel || `✏️ <b>تعديل على ${typeAr} مسجّلة</b>`;
+
+  const lines = [
+    `${icon} ${title}`,
+    '━━━━━━━━━━━━━━━━━',
+    `📌 <b>الكود:</b> <code>${escapeTelegramHtml(params.recordId)}</code>`,
+    `👤 <b>العميل/المستفيد:</b> ${escapeTelegramHtml(params.customerName || '-')}`,
+    `✍️ <b>بواسطة الموظف:</b> ${escapeTelegramHtml(params.senderName || '-')}`,
+    `💬 <b>الجروب:</b> ${escapeTelegramHtml(params.groupName || '-')}`,
+    '',
+    `📋 <b>تفاصيل التغيير:</b>`,
+    ...params.changes.map((c) => `• ${escapeTelegramHtml(c)}`),
+    '',
+    `💡 <i>ملاحظة: يرجى التأكد من مطابقة التعديل في Elharamain ERP إذا كانت الحركة قد سُجّلت بالفعل.</i>`,
+  ];
+
+  await sendTelegramAlert(lines.join('\n'), {
+    dedupeKey: `record_edit:${params.recordId}:${params.changes.join('|')}`,
+    cooldownMs: 15_000,
+  });
+}

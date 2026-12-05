@@ -8,6 +8,8 @@ export type HitlWarningKind =
   | 'transfer_rejection'
   | 'bare_media_warning'
   | 'order_missing_part2'
+  | 'deleted_message_warning'
+  | 'edit_missing_reply_warning'
   | 'test_preview';
 
 export type HitlDecision = 'approved' | 'rejected_not_issue' | 'ignored';
@@ -192,6 +194,10 @@ function formatKindLabel(kind: HitlWarningKind): string {
       return '📷 صورة إيصال بدون بيانات نصية';
     case 'order_missing_part2':
       return '📦 طلبية ناقصة مبلغ التحصيل (الجزء الثاني)';
+    case 'deleted_message_warning':
+      return '🗑️ مخالفة: موظف مسح رسالة من الجروب!';
+    case 'edit_missing_reply_warning':
+      return '✏️ أمر تعديل بدون عمل Reply على الرسالة الأصلية';
     case 'test_preview':
       return '🧪 بطاقة مراجعة تجريبية (لن تُرسل لأي جروب واتساب)';
     default:

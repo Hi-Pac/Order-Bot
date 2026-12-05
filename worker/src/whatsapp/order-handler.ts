@@ -1,5 +1,5 @@
 import { logger } from '../lib/logger';
-import { sendAiReviewOrderTelegramAlert } from '../lib/notifier';
+import { sendAiReviewOrderTelegramAlert, sendRecordEditTelegramAlert } from '../lib/notifier';
 import { parseOrderWithAiFallback } from '../parsers/ai-fallback';
 import { requestEmployeeWarningApproval } from '../services/hitl-approval';
 import {
@@ -69,61 +69,127 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
     if (existing?.is_complete) return;
   }
 
-  // 1. Quick Edit Commands (now with Arabic-Indic digit normalization!)
+  // 1. Quick Edit / Cancel Commands (STRICT: MUST Reply/Quote original order or Bot confirmation!)
   const quickCmd = parseQuickOrderCommand(ctx.body);
-  if (quickCmd) {
+  if (quickCmd && !ctx.isHistory) {
     let targetOrder: BotOrder | null = null;
     if (ctx.quotedText) {
       const mId = ctx.quotedText.match(/ORD-[A-Za-z0-9-]+/);
       if (mId) {
-        const all = await db.getOrders();
-        targetOrder = all.find((o) => o.id === mId[0]) || null;
+        targetOrder = await db.getOrderById(mId[0]);
       }
     }
-    if (!targetOrder) {
-      targetOrder = await db.findRecentOrderBySender(ctx.sender, 60);
+    if (!targetOrder && ctx.quotedStanzaId) {
+      targetOrder = await db.findOrderByMessageId(ctx.quotedStanzaId);
     }
 
-    if (targetOrder) {
-      if (quickCmd.type === 'amount') {
-        await db.updateOrder(targetOrder.id, {
-          collection_amount: quickCmd.value,
-          is_edited: true,
-          edited_at: new Date().toISOString(),
+    if (!targetOrder) {
+      if (ctx.enableOrdersReplies) {
+        const guidance =
+          `⚠️ *تنبيه: لم يتم تنفيذ التعديل/الإلغاء*\n` +
+          `━━━━━━━━━━━━━━━━━\n` +
+          `📌 لتعديل أو إلغاء أي طلبية بدقة، يُرجى عمل *رد (Reply)* على رسالة الطلبية الأصلية أو على رسالة تأكيد البوت ثم كتابة التعديل (مثال: \`تعديل التحصيل 4500\` أو \`إلغاء\`).`;
+        await requestEmployeeWarningApproval({
+          kind: 'edit_missing_reply_warning',
+          groupId: ctx.groupId,
+          groupName: ctx.groupName || 'طلبيات وسط الدلتا',
+          senderName: ctx.contactName || ctx.sender,
+          rawMessage: ctx.body,
+          detectedReason: 'أمر تعديل/إلغاء طلبية بدون عمل Reply على رسالة الطلبية أو رد البوت',
+          proposedReply: guidance,
+          sendDirectly: async () => {
+            await ctx.reply(guidance);
+          },
         });
-        if (ctx.enableOrdersReplies) {
-          await ctx.reply(
-            `✏️ *تم تحديث مبلغ التحصيل بنجاح*\n━━━━━━━━━━━━━━━━━\n📌 *كود الطلب:* ${targetOrder.id}\n👤 *العميل:* ${targetOrder.customer_name}\n💰 *التحصيل الجديد:* ${quickCmd.value.toLocaleString('ar-EG')} ج.م`
-          );
-        }
-        return;
       }
-      if (quickCmd.type === 'phone') {
-        await db.updateOrder(targetOrder.id, {
-          phone: quickCmd.value,
-          is_edited: true,
-          edited_at: new Date().toISOString(),
-        });
-        if (ctx.enableOrdersReplies) {
-          await ctx.reply(
-            `✏️ *تم تحديث رقم الهاتف بنجاح*\n━━━━━━━━━━━━━━━━━\n📌 *كود الطلب:* ${targetOrder.id}\n👤 *العميل:* ${targetOrder.customer_name}\n📞 *الهاتف الجديد:* ${quickCmd.value}`
-          );
-        }
-        return;
+      return;
+    }
+
+    const editTimeAr = new Date().toLocaleTimeString('ar-EG', {
+      timeZone: 'Africa/Cairo',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+    const history = [...(targetOrder.edit_history || []), { time: editTimeAr, new: ctx.body }];
+
+    if (quickCmd.type === 'amount' || quickCmd.type === 'phone' || quickCmd.type === 'multi') {
+      const newAmt =
+        quickCmd.type === 'amount'
+          ? quickCmd.value
+          : quickCmd.type === 'multi' && quickCmd.amount
+            ? quickCmd.amount
+            : targetOrder.collection_amount;
+      const newPhone =
+        quickCmd.type === 'phone'
+          ? quickCmd.value
+          : quickCmd.type === 'multi' && quickCmd.phone
+            ? quickCmd.phone
+            : targetOrder.phone;
+
+      const changes: string[] = [];
+      if (newAmt !== targetOrder.collection_amount) {
+        changes.push(`التحصيل: ${Number(targetOrder.collection_amount || 0).toLocaleString('en-US')} ← ${Number(newAmt).toLocaleString('en-US')} ج.م`);
       }
-      if (quickCmd.type === 'cancel') {
-        await db.updateOrder(targetOrder.id, {
-          status: 'ملغي',
-          is_edited: true,
-          edited_at: new Date().toISOString(),
-        });
-        if (ctx.enableOrdersReplies) {
-          await ctx.reply(
-            `🚫 *تم إلغاء الطلبية*\n━━━━━━━━━━━━━━━━━\n📌 *كود الطلب:* ${targetOrder.id}\n👤 *العميل:* ${targetOrder.customer_name}\n⚠️ *الحالة:* ملغي بناءً على طلب الموظف`
-          );
-        }
-        return;
+      if (newPhone && newPhone !== targetOrder.phone) {
+        changes.push(`الهاتف: ${targetOrder.phone || '-'} ← ${newPhone}`);
       }
+
+      await db.updateOrder(targetOrder.id, {
+        collection_amount: newAmt,
+        phone: newPhone,
+        is_complete: true,
+        is_edited: true,
+        edited_at: editTimeAr,
+        edit_history: history,
+      });
+
+      if (ctx.enableOrdersReplies) {
+        const lines = [
+          `✏️ *تم تحديث بيانات الطلبية (تعديل)*`,
+          `━━━━━━━━━━━━━━━━━`,
+          `📌 *كود الطلب:* \`${targetOrder.id}\``,
+          `👤 *العميل:* ${targetOrder.customer_name || 'عميل'} ${newPhone ? `(${newPhone})` : ''}`,
+          ...(changes.length > 0
+            ? changes.map((c) => `🔄 ${c}`)
+            : [`💰 *التحصيل الحالي:* ${Number(newAmt).toLocaleString('ar-EG')} ج.م`]),
+        ];
+        await ctx.reply(lines.join('\n'));
+      }
+
+      void sendRecordEditTelegramAlert({
+        recordType: 'order',
+        recordId: targetOrder.id,
+        customerName: targetOrder.customer_name || 'عميل',
+        senderName: ctx.contactName || ctx.sender,
+        groupName: ctx.groupName || 'طلبيات وسط الدلتا',
+        changes: changes.length ? changes : [`تأكيد/تحديث: ${ctx.body}`],
+      });
+      return;
+    }
+
+    if (quickCmd.type === 'cancel') {
+      await db.updateOrder(targetOrder.id, {
+        status: 'ملغي',
+        is_edited: true,
+        edited_at: editTimeAr,
+        edit_history: history,
+      });
+      if (ctx.enableOrdersReplies) {
+        await ctx.reply(
+          `🚫 *تم إلغاء الطلبية*\n━━━━━━━━━━━━━━━━━\n📌 *كود الطلب:* \`${targetOrder.id}\`\n👤 *العميل:* ${targetOrder.customer_name}\n⚠️ *الحالة:* ملغي بناءً على طلب الموظف`
+        );
+      }
+      void sendRecordEditTelegramAlert({
+        recordType: 'order',
+        recordId: targetOrder.id,
+        customerName: targetOrder.customer_name || 'عميل',
+        senderName: ctx.contactName || ctx.sender,
+        groupName: ctx.groupName || 'طلبيات وسط الدلتا',
+        actionLabel: '🚫 <b>إلغاء طلبية بواسطة موظف</b>',
+        changes: [`تغيير الحالة: ${targetOrder.status} ← ملغي`, `المبلغ: ${Number(targetOrder.collection_amount || 0).toLocaleString('en-US')} ج.م`],
+      });
+      return;
     }
   }
 
@@ -209,19 +275,64 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
       return;
     }
 
-    // 2. Exact Quote Match against already-saved order
+    // 2. Exact Quote Match against already-saved order (show EDIT card if already complete!)
     if (ctx.quotedStanzaId) {
       const quotedOrder = await db.findOrderByMessageId(ctx.quotedStanzaId);
       if (quotedOrder) {
+        const wasComplete = Boolean(quotedOrder.is_complete);
+        const oldAmt = Number(quotedOrder.collection_amount) || 0;
+        const oldPhone = quotedOrder.phone || '';
         const p2 = parsePart2(ctx.body);
-        const updated = await db.updateOrder(quotedOrder.id, {
-          collection_amount: p2.collectionAmount || quotedOrder.collection_amount,
-          phone: p2.phone || quotedOrder.phone,
-          raw_part2: ctx.body,
-          part2_msg_id: ctx.msgId || null,
-          is_complete: true,
+        const newAmt = p2.collectionAmount || oldAmt;
+        const newPhone = p2.phone || oldPhone;
+        const editTimeAr = new Date().toLocaleTimeString('ar-EG', {
+          timeZone: 'Africa/Cairo',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: true,
         });
-        if (updated && ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(updated));
+        const updated = await db.updateOrder(quotedOrder.id, {
+          collection_amount: newAmt,
+          phone: newPhone,
+          raw_part2: ctx.body,
+          part2_msg_id: ctx.msgId || quotedOrder.part2_msg_id,
+          is_complete: true,
+          ...(wasComplete
+            ? {
+                is_edited: true,
+                edited_at: editTimeAr,
+                edit_history: [...(quotedOrder.edit_history || []), { time: editTimeAr, new: ctx.body }],
+              }
+            : {}),
+        });
+        if (updated && ctx.enableOrdersReplies) {
+          if (wasComplete) {
+            const changes: string[] = [];
+            if (newAmt !== oldAmt) {
+              changes.push(`التحصيل: ${oldAmt.toLocaleString('en-US')} ← ${newAmt.toLocaleString('en-US')} ج.م`);
+            }
+            if (newPhone !== oldPhone) {
+              changes.push(`الهاتف: ${oldPhone || '-'} ← ${newPhone}`);
+            }
+            await ctx.reply(
+              `✏️ *تم تحديث بيانات الطلبية (تعديل)*\n` +
+                `━━━━━━━━━━━━━━━━━\n` +
+                `📌 *كود الطلب:* \`${updated.id}\`\n` +
+                `👤 *العميل:* ${updated.customer_name || 'عميل'} ${newPhone ? `(${newPhone})` : ''}\n` +
+                (changes.length ? changes.map((c) => `🔄 ${c}`).join('\n') : `💰 *المطلوب تحصيله:* ${newAmt.toLocaleString('ar-EG')} ج.م`)
+            );
+            void sendRecordEditTelegramAlert({
+              recordType: 'order',
+              recordId: updated.id,
+              customerName: updated.customer_name || 'عميل',
+              senderName: ctx.contactName || ctx.sender,
+              groupName: ctx.groupName || 'طلبيات وسط الدلتا',
+              changes: changes.length ? changes : [`تحديث التحصيل: ${newAmt} ج.م`],
+            });
+          } else {
+            await ctx.reply(formatOrderConfirmationCard(updated));
+          }
+        }
         return;
       }
     }
@@ -501,19 +612,25 @@ export async function handleOrderEdit(params: {
   });
   const history = [...(existing.edit_history || []), { time: editTime, new: newBody }];
 
+  const oldAmt = Number(existing.collection_amount) || 0;
+  const oldItemsCount = (existing.items || []).reduce((s, i) => s + (Number(i.quantity) || 0), 0);
+  const newItems = reParsed.items.length ? reParsed.items : existing.items;
+  const newItemsCount = (newItems || []).reduce((s, i) => s + (Number(i.quantity) || 0), 0);
+  const newAmt = reParsed.collectionAmount || existing.collection_amount;
+
   const updated = await db.updateOrder(existing.id, {
-    customer_name: reParsed.customerName,
-    shop_name: reParsed.shopName,
+    customer_name: reParsed.customerName || existing.customer_name,
+    shop_name: reParsed.shopName || existing.shop_name,
     phone: reParsed.phone || existing.phone,
     address: reParsed.address || existing.address,
     order_date: reParsed.orderDate || existing.order_date,
-    items: reParsed.items.length ? reParsed.items : existing.items,
+    items: newItems,
     weight: reParsed.weight || existing.weight,
     texture: reParsed.texture || existing.texture,
     gifts: reParsed.gifts,
     shipping_notes: reParsed.shippingNotes,
     notes: reParsed.notes,
-    collection_amount: reParsed.collectionAmount || existing.collection_amount,
+    collection_amount: newAmt,
     raw_part1: updatedPart1,
     raw_part2: updatedPart2,
     is_edited: true,
@@ -521,15 +638,39 @@ export async function handleOrderEdit(params: {
     edit_history: history,
   });
 
-  if (updated && canReply) {
-    const amountStr =
-      updated.collection_amount > 0
-        ? `${Number(updated.collection_amount).toLocaleString('ar-EG')} ج.م`
-        : 'مطلوب التواصل مع الفرع';
-    const phoneStr = updated.phone ? `(${updated.phone})` : '';
-    await sendMessage(
-      groupId,
-      `✏️ *تم تحديث بيانات الطلبية (تعديل)*\n━━━━━━━━━━━━━━━━━\n📌 *كود الطلب:* \`${updated.id}\`\n👤 *العميل:* ${updated.customer_name || 'عميل'} ${phoneStr}\n💰 *المطلوب تحصيله:* ${amountStr}`
-    );
+  if (updated) {
+    const changes: string[] = [];
+    if (newItemsCount !== oldItemsCount || updatedPart1 !== existing.raw_part1) {
+      changes.push(`تعديل الأصناف/الكميات (إجمالي العبوات: ${oldItemsCount} ← ${newItemsCount})`);
+    }
+    if (newAmt !== oldAmt) {
+      changes.push(`التحصيل: ${oldAmt.toLocaleString('en-US')} ← ${Number(newAmt).toLocaleString('en-US')} ج.م`);
+    }
+    if (!isCatchup) {
+      void sendRecordEditTelegramAlert({
+        recordType: 'order',
+        recordId: updated.id,
+        customerName: updated.customer_name || 'عميل',
+        senderName: sender,
+        groupName: updated.group_name || 'طلبيات وسط الدلتا',
+        changes: changes.length ? changes : ['تعديل نص رسالة الطلبية على واتساب'],
+      });
+    }
+    if (canReply) {
+      const amountStr =
+        updated.collection_amount > 0
+          ? `${Number(updated.collection_amount).toLocaleString('ar-EG')} ج.م`
+          : 'مطلوب التواصل مع الفرع';
+      const phoneStr = updated.phone ? `(${updated.phone})` : '';
+      await sendMessage(
+        groupId,
+        `✏️ *تم تحديث بيانات الطلبية (تعديل)*\n` +
+          `━━━━━━━━━━━━━━━━━\n` +
+          `📌 *كود الطلب:* \`${updated.id}\`\n` +
+          `👤 *العميل:* ${updated.customer_name || 'عميل'} ${phoneStr}\n` +
+          (changes.length ? `${changes.map((c) => `🔄 ${c}`).join('\n')}\n` : '') +
+          `💰 *المطلوب تحصيله:* ${amountStr}`
+      );
+    }
   }
 }
