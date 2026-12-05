@@ -1,6 +1,7 @@
 import { logger } from '../lib/logger';
 import { sendAiReviewOrderTelegramAlert } from '../lib/notifier';
 import { parseOrderWithAiFallback } from '../parsers/ai-fallback';
+import { requestEmployeeWarningApproval } from '../services/hitl-approval';
 import {
   isOrderPart1,
   isOrderPart2,
@@ -427,12 +428,23 @@ export async function flushExpiredPendingOrders(
         isWithinWorkingHours;
 
       if (canReply) {
-        await sendMessage(
-          entry.group_id,
+        const reminderText =
           `💡 *تم رصد أصناف طلبية (${saved.customer_name || 'العميل'})* ⏳\n` +
-            `📌 *كود مؤقت:* ${saved.id}\n` +
-            `برجاء إرسال *مبلغ التحصيل* و*رقم هاتف العميل* لاعتماد الطلبية بالكامل وإرسالها للتجهيز.`
-        );
+          `📌 *كود مؤقت:* ${saved.id}\n` +
+          `برجاء إرسال *مبلغ التحصيل* و*رقم هاتف العميل* لاعتماد الطلبية بالكامل وإرسالها للتجهيز.`;
+
+        await requestEmployeeWarningApproval({
+          kind: 'order_missing_part2',
+          groupId: entry.group_id,
+          groupName: entry.group_name || 'طلبيات وسط الدلتا',
+          senderName: entry.sender_name || entry.sender,
+          rawMessage: p1.rawPart1 || '',
+          detectedReason: `تم إرسال أصناف الطلبية (${saved.customer_name || 'عميل'}) ولم يصل الجزء الثاني (مبلغ التحصيل) خلال مهلة الانتظار`,
+          proposedReply: reminderText,
+          sendDirectly: async () => {
+            await sendMessage(entry.group_id, reminderText);
+          },
+        });
       }
     } catch (err) {
       logger.error({ err, part1MsgId: entry.part1_msg_id }, 'Failed flushing expired pending order');

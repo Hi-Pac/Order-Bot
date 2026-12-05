@@ -2,6 +2,13 @@ import { escapeHtml, showToast } from '../lib/utils';
 import { workerFetch } from '../lib/workerApi';
 import { BotSettingsRecord, BotStatusResponse } from '../types';
 
+interface HitlStatePayload {
+  config: { requireTelegramApprovalForWarnings: boolean; approvalTtlHours: number };
+  stats: { pendingCount: number; approvedCount: number; rejectedCount: number; ignoredCount: number; totalDecisions: number };
+  pending: Array<{ id: string; kind: string; groupName: string; senderName: string; rawMessage: string; detectedReason: string; createdAt: string }>;
+  learningLog: Array<{ id: string; groupName: string; senderName: string; rawMessage: string; detectedReason: string; decision: string; decidedAt: string }>;
+}
+
 interface SettingsPayload {
   settings: BotSettingsRecord;
   botStatus: string;
@@ -27,7 +34,18 @@ export async function renderSettingsTab(
   container.innerHTML = `<div class="p-8 text-center text-slate-400 font-bold"><i class="fa-solid fa-spinner fa-spin"></i> جاري تحميل غرفة التحكم...</div>`;
 
   try {
-    const data = await workerFetch<SettingsPayload>('/api/settings');
+    const [data, hitl] = await Promise.all([
+      workerFetch<SettingsPayload>('/api/settings'),
+      workerFetch<HitlStatePayload>('/api/hitl/state').catch(
+        () =>
+          ({
+            config: { requireTelegramApprovalForWarnings: true, approvalTtlHours: 4 },
+            stats: { pendingCount: 0, approvedCount: 0, rejectedCount: 0, ignoredCount: 0, totalDecisions: 0 },
+            pending: [],
+            learningLog: [],
+          }) as HitlStatePayload
+      ),
+    ]);
     const s = data.settings;
     const groups = data.groups || [];
     const selectedOffDays = new Set<number>(Array.isArray(s.off_days) ? s.off_days : []);
@@ -167,6 +185,86 @@ export async function renderSettingsTab(
           </form>
 
           <div class="space-y-5">
+            <div class="bg-white p-5 rounded-2xl border-2 ${hitl.config.requireTelegramApprovalForWarnings ? 'border-indigo-300' : 'border-slate-200'} shadow-sm space-y-3 text-xs">
+              <div class="flex items-center justify-between border-b pb-2">
+                <h3 class="font-extrabold text-slate-900 text-sm">🛡️ بوابة المراجعة المسبقة والتعلّم عبر Telegram</h3>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${hitl.config.requireTelegramApprovalForWarnings ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}">
+                  ${hitl.config.requireTelegramApprovalForWarnings ? 'مفعّلة ✅' : 'متوقفة'}
+                </span>
+              </div>
+              <p class="text-[11px] text-slate-600 leading-relaxed">
+                عند تفعيلها، أي <b>تنبيه أو رفض أو طلب تعديل</b> موجّه للموظفين يُرسل لك أولاً على Telegram بأزرار (<b>موافق</b> / <b>رفض وتعلّم</b> / <b>تجاهل</b>) قبل إرساله للواتساب. أما ردود التأكيد الطبيعية فتُرسل مباشرة كالمعتاد.
+              </p>
+              <div class="grid grid-cols-3 gap-2 text-center font-mono">
+                <div class="p-2 rounded-xl bg-amber-50 border border-amber-200">
+                  <div class="text-base font-black text-amber-700">${hitl.stats.pendingCount}</div>
+                  <div class="text-[10px] font-sans font-bold text-slate-600">بانتظار قرارك</div>
+                </div>
+                <div class="p-2 rounded-xl bg-emerald-50 border border-emerald-200">
+                  <div class="text-base font-black text-emerald-700">${hitl.stats.approvedCount}</div>
+                  <div class="text-[10px] font-sans font-bold text-slate-600">تم اعتمادها</div>
+                </div>
+                <div class="p-2 rounded-xl bg-indigo-50 border border-indigo-200">
+                  <div class="text-base font-black text-indigo-700">${hitl.stats.rejectedCount}</div>
+                  <div class="text-[10px] font-sans font-bold text-slate-600">رفض + تعلّم 🧠</div>
+                </div>
+              </div>
+              <div class="flex gap-2">
+                <button id="btnToggleHitl" type="button" class="flex-1 py-2 rounded-xl font-bold cursor-pointer text-white ${hitl.config.requireTelegramApprovalForWarnings ? 'bg-amber-600 hover:bg-amber-700' : 'bg-indigo-600 hover:bg-indigo-700'}">
+                  ${hitl.config.requireTelegramApprovalForWarnings ? '⏸️ إيقاف المراجعة المسبقة (رد آلي مباشر)' : '🛡️ تفعيل المراجعة المسبقة عبر Telegram'}
+                </button>
+                <button id="btnSendHitlTest" type="button" class="px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold cursor-pointer" title="إرسال بطاقة تجريبية إلى Telegram بدون لمس واتساب">
+                  🧪 تجربة الأزرار
+                </button>
+              </div>
+              ${
+                hitl.pending.length > 0
+                  ? `<div class="space-y-2 pt-2 border-t border-slate-100">
+                      <div class="font-bold text-amber-800">⏳ تنبيهات بانتظار موافقتك الآن:</div>
+                      ${hitl.pending
+                        .slice(0, 5)
+                        .map(
+                          (p) => `
+                        <div class="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200 space-y-1.5">
+                          <div class="flex justify-between font-bold text-slate-900">
+                            <span>${escapeHtml(p.senderName)} (${escapeHtml(p.groupName)})</span>
+                            <span class="font-mono text-[10px] text-indigo-700">${escapeHtml(p.id)}</span>
+                          </div>
+                          <div class="text-[11px] text-slate-600 truncate">${escapeHtml(p.detectedReason)}</div>
+                          <div class="flex gap-1.5">
+                            <button data-hitl-act="apr:${escapeHtml(p.id)}" class="px-2 py-1 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer">✅ موافق</button>
+                            <button data-hitl-act="rej:${escapeHtml(p.id)}" class="px-2 py-1 rounded-lg bg-indigo-600 text-white font-bold cursor-pointer">❌ رفض وتعلّم</button>
+                            <button data-hitl-act="ign:${escapeHtml(p.id)}" class="px-2 py-1 rounded-lg bg-slate-200 text-slate-700 font-bold cursor-pointer">🔇 تجاهل</button>
+                          </div>
+                        </div>`
+                        )
+                        .join('')}
+                    </div>`
+                  : ''
+              }
+              ${
+                hitl.learningLog.length > 0
+                  ? `<details class="pt-2 border-t border-slate-100">
+                      <summary class="cursor-pointer font-bold text-indigo-700">🧠 سجل قرارات التدريب الأخيرة (${hitl.learningLog.length})</summary>
+                      <div class="mt-2 space-y-1.5 max-h-44 overflow-y-auto">
+                        ${hitl.learningLog
+                          .slice(0, 10)
+                          .map(
+                            (l) => `
+                          <div class="p-2 rounded-lg bg-slate-50 border border-slate-200 text-[11px]">
+                            <span class="font-bold ${l.decision === 'approved' ? 'text-emerald-700' : l.decision === 'rejected_not_issue' ? 'text-indigo-700' : 'text-slate-500'}">
+                              ${l.decision === 'approved' ? '✅ أُرسل' : l.decision === 'rejected_not_issue' ? '🧠 ليست مشكلة (تم التعلّم)' : '🔇 تجاهل'}
+                            </span>
+                            — <b>${escapeHtml(l.senderName)}</b>: ${escapeHtml((l.rawMessage || '').slice(0, 80))}
+                          </div>`
+                          )
+                          .join('')}
+                      </div>
+                    </details>`
+                  : ''
+              }
+            </div>
+
             <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3 text-xs">
               <h3 class="font-extrabold text-slate-900 text-sm border-b pb-2">🔌 حالة التكاملات السحابية</h3>
               <div class="flex justify-between"><span>Elharamain ERP (قراءة فقط):</span><b>${data.integrations.erp ? '✅ متصل' : '⚠️ غير مضبوط'}</b></div>
@@ -282,6 +380,47 @@ export async function renderSettingsTab(
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'فشل حفظ الإعدادات', 'error');
       }
+    });
+
+    container.querySelector('#btnToggleHitl')?.addEventListener('click', async () => {
+      try {
+        const nextVal = !hitl.config.requireTelegramApprovalForWarnings;
+        await workerFetch('/api/hitl/config', {
+          method: 'POST',
+          body: JSON.stringify({ requireTelegramApprovalForWarnings: nextVal }),
+        });
+        showToast(nextVal ? 'تم تفعيل بوابة المراجعة المسبقة عبر Telegram 🛡️' : 'تم التحويل للرد الآلي المباشر بدون مراجعة 🔊', 'success');
+        await renderSettingsTab(container, statusObj, onSettingsSaved);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'فشل التحديث', 'error');
+      }
+    });
+
+    container.querySelector('#btnSendHitlTest')?.addEventListener('click', async () => {
+      try {
+        const res = await workerFetch<{ success: boolean; message: string }>('/api/hitl/test-card', { method: 'POST' });
+        showToast(res.message, res.success ? 'success' : 'error');
+        await renderSettingsTab(container, statusObj, onSettingsSaved);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'فشل الإرسال', 'error');
+      }
+    });
+
+    container.querySelectorAll<HTMLButtonElement>('[data-hitl-act]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const [action, id] = (btn.dataset.hitlAct || '').split(':');
+        if (!action || !id) return;
+        try {
+          const res = await workerFetch<{ ok: boolean; message: string }>('/api/hitl/decide', {
+            method: 'POST',
+            body: JSON.stringify({ id, action }),
+          });
+          showToast(res.message, res.ok ? 'success' : 'error');
+          await renderSettingsTab(container, statusObj, onSettingsSaved);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'فشل تنفيذ القرار', 'error');
+        }
+      });
     });
 
     container.querySelector('#btnTestTelegram')?.addEventListener('click', async () => {

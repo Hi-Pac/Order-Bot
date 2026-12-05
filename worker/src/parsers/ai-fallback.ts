@@ -3,6 +3,7 @@ import { env, isBotSupabaseConfigured, isGeminiConfigured } from '../config/env'
 import { loadErpCache } from '../lib/erp-client';
 import { logger } from '../lib/logger';
 import { getBotSupabase } from '../lib/supabase';
+import { getHitlLearningLog, registerHitlLearningInvalidator } from '../services/hitl-approval';
 import { normalizeArabicDigits } from './normalize';
 import { ParsedOrder } from './order-parser';
 
@@ -72,6 +73,10 @@ const BASE_ORDER_AI_PROMPT = `أنت محلل طلبيات خبير خاص بف�
 let dynamicContextCache: { text: string; loadedAt: number } | null = null;
 const EXAMPLES_TTL_MS = 30 * 60 * 1000;
 
+registerHitlLearningInvalidator(() => {
+  dynamicContextCache = null;
+});
+
 /**
  * Dynamic Few-Shot Learning:
  * Pulls real completed employee orders from Supabase + top ERP customer names
@@ -137,6 +142,16 @@ async function buildDynamicEmployeeStyleContext(): Promise<string> {
       if (sampleNames) {
         parts.push(`\nنماذج من أسماء عملاء الفرع المسجلين في الـ ERP للاستئناس الإملائي: ${sampleNames}`);
       }
+    }
+
+    // Active Learning from Owner's Telegram HITL Feedback ("ليست مشكلة")
+    const learningLog = await getHitlLearningLog().catch(() => []);
+    const falsePositives = learningLog.filter((l) => l.decision === 'rejected_not_issue').slice(0, 8);
+    if (falsePositives.length > 0) {
+      parts.push('\nتوجيهات تعلمها البوت من مراجعة المدير (رسائل طبيعية وليست أخطاء — راعِ هذا الأسلوب):');
+      falsePositives.forEach((fp, i) => {
+        parts.push(`${i + 1}) [${fp.groupName}] "${fp.rawMessage.slice(0, 140)}" (كان البوت يظنها: ${fp.detectedReason})`);
+      });
     }
 
     const built = parts.join('\n');

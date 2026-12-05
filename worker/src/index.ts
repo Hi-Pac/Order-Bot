@@ -6,6 +6,7 @@ import { syncFromERP } from './lib/erp-client';
 import { logger } from './lib/logger';
 import { sendTelegramAlert } from './lib/notifier';
 import { apiRouter } from './routes/api';
+import { startTelegramCallbackPoller } from './services/hitl-approval';
 import { whatsappManager } from './whatsapp/manager';
 
 process.on('uncaughtException', (err) => {
@@ -56,6 +57,10 @@ app.use('/api', apiRouter);
 app.listen(env.PORT, () => {
   logger.info({ port: env.PORT, env: env.NODE_ENV }, 'Order & Transfer Bot Worker V2 started');
   void whatsappManager.init();
+
+  startTelegramCallbackPoller(async (groupId, text) => {
+    await whatsappManager.sendTestMessage(groupId, text);
+  });
 
   if (isErpConfigured()) {
     void syncFromERP()

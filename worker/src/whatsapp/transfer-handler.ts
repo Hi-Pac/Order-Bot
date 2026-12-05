@@ -8,6 +8,7 @@ import {
   parseUnifiedTransfer,
 } from '../parsers/transfer-parser';
 import { db } from '../repositories/db';
+import { requestEmployeeWarningApproval } from '../services/hitl-approval';
 import { runVisionAuditPipeline } from '../services/vision-audit';
 import { BotSettings } from '../types/models';
 import { ReplyFn } from './order-handler';
@@ -300,16 +301,28 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
     return;
   }
 
-  // Strict Mode rejection notice
+  // Strict Mode rejection notice -> routed through Telegram HITL Approval Gate when enabled!
   if (ctx.enableTransfersReplies) {
     const errorsList = parsed.errors.map((err) => `• ${err}`).join('\n');
-    await ctx.reply(
+    const warningReply =
       `⚠️ *تنبيه: لم يتم تسجيل التحويل*\n` +
-        `━━━━━━━━━━━━━━━━━\n` +
-        `❌ *سبب الرفض:*\n` +
-        `${errorsList}\n\n` +
-        `📌 *يرجى مراجعة "الرسالة المثبتة 📌" بأعلى الجروب لمعرفة النموذج المعتمد وإعادة الإرسال.*`
-    );
+      `━━━━━━━━━━━━━━━━━\n` +
+      `❌ *سبب الرفض:*\n` +
+      `${errorsList}\n\n` +
+      `📌 *يرجى مراجعة "الرسالة المثبتة 📌" بأعلى الجروب لمعرفة النموذج المعتمد وإعادة الإرسال.*`;
+
+    await requestEmployeeWarningApproval({
+      kind: 'transfer_rejection',
+      groupId: ctx.groupId,
+      groupName: ctx.groupName || 'تحويلات وسط الدلتا',
+      senderName: ctx.contactName || ctx.sender,
+      rawMessage: ctx.body,
+      detectedReason: parsed.errors.join(' | '),
+      proposedReply: warningReply,
+      sendDirectly: async () => {
+        await ctx.reply(warningReply);
+      },
+    });
   }
 }
 

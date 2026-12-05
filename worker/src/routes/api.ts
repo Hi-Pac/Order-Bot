@@ -10,6 +10,12 @@ import { parseExportedChat, parseLegacyTransfer, parseUnifiedTransfer } from '..
 import { db } from '../repositories/db';
 import { applyErpAmountToBotOrder, runCrossAudit, syncOrderStatusesFromAudit } from '../services/audit-engine';
 import { mergeDistributorSubCustomers } from '../services/distributors';
+import {
+  decidePendingApproval,
+  getHitlDashboardState,
+  saveHitlConfig,
+  sendTestApprovalCard,
+} from '../services/hitl-approval';
 import { getMonthlyReconciliation, snapshotMonthlyOpeningFromERP } from '../services/reconciliation';
 import { applyReceiptAuditAmount, runVisionAuditPipeline } from '../services/vision-audit';
 import { whatsappManager } from '../whatsapp/manager';
@@ -145,6 +151,62 @@ apiRouter.post('/bot/test-telegram', async (_req, res) => {
     return;
   }
   res.json({ success: true, message: 'تم إرسال رسالة الاختبار إلى Telegram بنجاح' });
+});
+
+// ---------------- HITL TELEGRAM APPROVAL & ACTIVE LEARNING ----------------
+apiRouter.get('/hitl/state', async (_req, res) => {
+  try {
+    res.json({ success: true, ...(await getHitlDashboardState()) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/hitl/config', async (req, res) => {
+  try {
+    const config = await saveHitlConfig({
+      requireTelegramApprovalForWarnings:
+        req.body?.requireTelegramApprovalForWarnings !== undefined
+          ? Boolean(req.body.requireTelegramApprovalForWarnings)
+          : undefined,
+      approvalTtlHours: req.body?.approvalTtlHours !== undefined ? Number(req.body.approvalTtlHours) : undefined,
+    });
+    res.json({ success: true, config });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/hitl/decide', async (req, res) => {
+  try {
+    const id = String(req.body?.id || '').trim();
+    const action = String(req.body?.action || '').trim() as 'apr' | 'rej' | 'ign';
+    if (!id || !['apr', 'rej', 'ign'].includes(action)) {
+      res.status(400).json({ success: false, error: 'id و action (apr/rej/ign) مطلوبان' });
+      return;
+    }
+    const result = await decidePendingApproval(id, action, 'لوحة التحكم', async (groupId, text) => {
+      await whatsappManager.sendTestMessage(groupId, text);
+    });
+    res.json({ success: result.ok, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/hitl/test-card', async (_req, res) => {
+  try {
+    const result = await sendTestApprovalCard();
+    res.json({
+      success: result.sent,
+      approvalId: result.approvalId,
+      message: result.sent
+        ? 'تم إرسال بطاقة موافقة تجريبية إلى Telegram ✅ جرّب الضغط على الأزرار الآن!'
+        : 'وضع المراجعة المسبقة متوقف حالياً أو Telegram غير مضبوط',
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 apiRouter.post('/sync-history', async (req, res) => {

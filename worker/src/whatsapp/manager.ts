@@ -15,6 +15,7 @@ import { backgroundQueue } from '../lib/queue';
 import { getSettings } from '../lib/supabase';
 import { formatCairoDate, formatCairoTime } from '../parsers/normalize';
 import { db } from '../repositories/db';
+import { requestEmployeeWarningApproval } from '../services/hitl-approval';
 import { runVisionAuditPipeline } from '../services/vision-audit';
 import { BotSettings } from '../types/models';
 import { useSupabaseAuthState } from './auth-state';
@@ -479,12 +480,25 @@ export class WhatsAppManager {
           return;
         }
         if (this.sock && this.status === 'CONNECTED') {
-          await this.sock.sendMessage(jid, {
-            text:
-              `⚠️ *تنبيه: صورة بدون بيانات التحويل*\n` +
-              `━━━━━━━━━━━━━━━━━\n` +
-              `⏱️ تم إرسال صورة إيصال أعلاه منذ دقيقتين دون إرفاق بيانات التحويل حتى الآن.\n\n` +
-              `📌 *يرجى إرسال بيانات التحويل طبقاً "للرسالة المثبتة 📌" بأعلى الجروب لاعتماد وتسجيل الحركة بالمنظومة.*`,
+          const bareWarning =
+            `⚠️ *تنبيه: صورة بدون بيانات التحويل*\n` +
+            `━━━━━━━━━━━━━━━━━\n` +
+            `⏱️ تم إرسال صورة إيصال أعلاه منذ دقيقتين دون إرفاق بيانات التحويل حتى الآن.\n\n` +
+            `📌 *يرجى إرسال بيانات التحويل طبقاً "للرسالة المثبتة 📌" بأعلى الجروب لاعتماد وتسجيل الحركة بالمنظومة.*`;
+
+          await requestEmployeeWarningApproval({
+            kind: 'bare_media_warning',
+            groupId: jid,
+            groupName: groupName || 'تحويلات وسط الدلتا',
+            senderName: contactName || sender,
+            rawMessage: '(صورة / ملف إيصال بدون نص مرفق)',
+            detectedReason: 'أُرسلت صورة إيصال بدون كتابة بيانات التحويل النصية لمدة دقيقتين',
+            proposedReply: bareWarning,
+            sendDirectly: async () => {
+              if (this.sock && this.status === 'CONNECTED') {
+                await this.sock.sendMessage(jid, { text: bareWarning });
+              }
+            },
           });
         }
       }, 120_000);

@@ -8,6 +8,7 @@ import {
   isDistributorCustomer,
   mergeDistributorSubCustomers,
 } from '../services/distributors';
+import { buildApprovalTelegramHtml } from '../services/hitl-approval';
 import { computeReconciliation, normalizePeriodYm } from '../services/reconciliation';
 import { compareReceiptWithText } from '../services/vision-audit';
 import { BotOrder, BotOutflow, BotTransfer, ErpSyncCache } from '../types/models';
@@ -374,4 +375,28 @@ test('Distributors: prevents generic first-name cross-contamination (Hilmy vs El
   const merged = mergeDistributorSubCustomers(groups, 'حلمي', ['م/ مجدي بشير', 'م/ حسام جديد']);
   const hilmyGroup = merged.find((g) => g.distributor === 'حلمي');
   assert.ok(hilmyGroup?.subCustomers.includes('م/ حسام جديد'));
+});
+
+test('HITL Telegram approval card safely escapes HTML and includes clear action context', () => {
+  const html = buildApprovalTelegramHtml({
+    id: 'AP-123456',
+    kind: 'transfer_rejection',
+    groupId: '123@g.us',
+    groupName: 'تحويلات وسط الدلتا',
+    senderName: 'أحمد <موظف>',
+    rawMessage: 'وارد 5000 <تجربة>',
+    detectedReason: 'طريقة الدفع غير محددة',
+    proposedReply: '⚠️ تنبيه: لم يتم تسجيل التحويل',
+    telegramChatId: '-1005840304845',
+    telegramMessageId: null,
+    createdAt: '2026-12-05T06:00:00Z',
+    expiresAt: '2026-12-05T10:00:00Z',
+    status: 'pending',
+    decidedAt: null,
+    decidedBy: '',
+  });
+  assert.ok(html.includes('AP-123456'));
+  assert.ok(html.includes('&lt;موظف&gt;'));
+  assert.ok(html.includes('طريقة الدفع غير محددة'));
+  assert.ok(html.includes('هل هذه مشكلة حقيقية'));
 });
