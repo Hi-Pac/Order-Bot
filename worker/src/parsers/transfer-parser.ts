@@ -317,8 +317,13 @@ export function parseUnifiedTransfer(text: string): UnifiedTransferResult {
   }
 
   if (!statementRaw) {
-    missing.push('البيان');
-    errors.push('البيان / تفاصيل الحركة غير محددة');
+    if (isOutflow && amount > 0 && matchedMethod && recipientRaw && recipientRaw.length >= 2) {
+      // Never drop a complete real outflow (e.g. 50,000 to المصنع) just because the optional 6th note line was omitted!
+      statementRaw = recipientRaw.includes('مصنع') ? 'دفعة للمصنع' : 'منصرف صادر';
+    } else {
+      missing.push('البيان');
+      errors.push('البيان / تفاصيل الحركة غير محددة');
+    }
   }
 
   let resolvedAccount = '';

@@ -136,6 +136,20 @@ test('Unified transfer parser tolerates Vodafone typos and rejects summary messa
 المصنع`;
   const sumRes = parseUnifiedTransfer(summaryMsg);
   assert.equal(sumRes.isValid, false);
+
+  // Complete 5-line factory outflow without optional 6th statement line must still be accepted!
+  const factoryNoNote = `صادر
+المكتب
+فودافون 1
+50000
+المصنع`;
+  const facRes = parseUnifiedTransfer(factoryNoNote);
+  assert.equal(facRes.isValid, true);
+  assert.equal(facRes.isOutflow, true);
+  assert.equal(facRes.amount, 50000);
+  assert.equal(facRes.beneficiary, 'المصنع');
+  assert.equal(facRes.methodKey, 'فودافون1');
+  assert.equal(facRes.statement, 'دفعة للمصنع');
 });
 
 test('Exported WhatsApp chat parser extracts multi-line messages', () => {

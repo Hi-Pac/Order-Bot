@@ -673,8 +673,10 @@ export async function handleTransferOrOutflowEdit(params: {
   // 3. Recovery: Employee edited a previously rejected message into a valid transfer OR outflow
   if (parsedU.isValid && parsedU.amount > 0) {
     if (parsedU.isOutflow) {
+      const isDup = await db.hasRecentDuplicateOutflow(parsedU.amount, parsedU.beneficiary || 'المصنع', editTsIso);
+      if (isDup) return;
       const { finalChannel, finalType } = resolveOutflowChannelAndType(parsedU, sender, sender, newBody);
-      await db.saveOutflow({
+      const saved = await db.saveOutflow({
         message_ts: editTsIso,
         date: editDate,
         time: editTime,
@@ -688,9 +690,21 @@ export async function handleTransferOrOutflowEdit(params: {
         whatsapp_msg_id: targetId,
         notes: parsedU.statement || newBody,
       });
-      logger.info({ targetId, amount: parsedU.amount }, 'Recovered outflow via WhatsApp edit');
+      logger.info({ targetId, id: saved.id, amount: parsedU.amount }, 'Recovered outflow via WhatsApp edit');
+      if (canReply && sendMessage) {
+        await sendMessage(
+          groupId,
+          `✅ *تم تسجيل المنصرف بنجاح (بعد التعديل)*\n` +
+            `━━━━━━━━━━━━━━━━━\n` +
+            `📌 *الكود:* ${saved.id}\n` +
+            `📤 *المستفيد:* ${saved.beneficiary}\n` +
+            `💰 *المبلغ:* ${Number(saved.amount).toLocaleString('ar-EG')} ج.م\n` +
+            `💳 *طريقة الصرف:* ${saved.method || 'فودافون كاش'}\n` +
+            `📋 *البيان:* ${saved.notes || '-'}`
+        );
+      }
     } else {
-      await db.saveTransfer({
+      const saved = await db.saveTransfer({
         message_ts: editTsIso,
         message_date: editDate,
         message_time: editTime,
@@ -710,7 +724,19 @@ export async function handleTransferOrOutflowEdit(params: {
         whatsapp_msg_id: targetId,
         status: 'معتمد',
       });
-      logger.info({ targetId, amount: parsedU.amount }, 'Recovered transfer via WhatsApp edit');
+      logger.info({ targetId, id: saved.id, amount: parsedU.amount }, 'Recovered transfer via WhatsApp edit');
+      if (canReply && sendMessage) {
+        await sendMessage(
+          groupId,
+          `✅ *تم تسجيل التحويل بنجاح (بعد التعديل)*\n` +
+            `━━━━━━━━━━━━━━━━━\n` +
+            `📌 *الكود:* ${saved.id}\n` +
+            `👤 *الراسل:* ${saved.customer_name}\n` +
+            `💰 *المبلغ:* ${Number(saved.amount).toLocaleString('ar-EG')} ج.م\n` +
+            `🏦 *المستلم:* ${saved.recipient}\n` +
+            `📋 *البيان:* ${saved.purpose || '-'}`
+        );
+      }
     }
   }
 }
