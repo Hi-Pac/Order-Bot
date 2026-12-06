@@ -30,6 +30,9 @@ export type QuickOrderCommand =
   | { type: 'amount'; value: number }
   | { type: 'phone'; value: string }
   | { type: 'multi'; amount?: number; phone?: string }
+  | { type: 'address'; value: string }
+  | { type: 'customer'; value: string }
+  | { type: 'items'; rawPart1: string }
   | { type: 'cancel' }
   | null;
 
@@ -88,6 +91,23 @@ export function parseQuickOrderCommand(body: string): QuickOrderCommand {
 
   const rest = norm.replace(/^(?:تعديل|تغيير|تحديث)\s*[:/\-\n]*\s*/i, '').trim();
   if (!rest) return null;
+
+  // Full/partial items replacement via Reply (e.g. "تعديل\nعدد 10 ش كود G85...")
+  if (/(?:عدد\s*\d+|شكار|شيكار|بستل|جالون|جردل|كود\s*[A-Za-z0-9])/i.test(rest)) {
+    return { type: 'items', rawPart1: rest };
+  }
+
+  // Address edit via Reply ("تعديل العنوان طنطا...")
+  const addrMatch = rest.match(/^(?:العنوان|عنوان)\s*[:/\-\s]+(.+)/i);
+  if (addrMatch && addrMatch[1].trim().length >= 3) {
+    return { type: 'address', value: addrMatch[1].trim() };
+  }
+
+  // Customer name edit via Reply ("تعديل العميل أحمد علي")
+  const custMatch = rest.match(/^(?:العميل|اسم\s*العميل|الاسم)\s*[:/\-\s]+(.+)/i);
+  if (custMatch && custMatch[1].trim().length >= 2) {
+    return { type: 'customer', value: custMatch[1].trim() };
+  }
 
   const phoneMatch = rest.match(/(01[0125]\d{8})/);
   const phone = phoneMatch ? phoneMatch[1] : '';

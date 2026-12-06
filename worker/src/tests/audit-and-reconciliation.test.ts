@@ -400,3 +400,64 @@ test('HITL Telegram approval card safely escapes HTML and includes clear action 
   assert.ok(html.includes('طريقة الدفع غير محددة'));
   assert.ok(html.includes('هل هذه مشكلة حقيقية'));
 });
+
+test('Cancelled transfers (status === ملغي) are excluded from Audit, Office Wallet, and Reconciliation', () => {
+  const activeTransfer = baseTransfer({
+    id: 'IN-VF1-0512-001',
+    message_ts: '2026-12-05T10:00:00+02:00',
+    customer_name: 'وليد هندي',
+    amount: 2000,
+    recipient: 'فودافون 1',
+    status: 'معتمد',
+  });
+  const cancelledTransfer = baseTransfer({
+    id: 'IN-VF1-0512-002',
+    message_ts: '2026-12-05T11:00:00+02:00',
+    customer_name: 'وليد هندي',
+    amount: 9999,
+    recipient: 'فودافون 1',
+    status: 'ملغي',
+  });
+
+  const report = computeCrossAudit({
+    fromYMD: '2026-12-01',
+    toYMD: '2026-12-06',
+    orders: [],
+    transfers: [activeTransfer, cancelledTransfer],
+    outflows: [],
+    erpCache: {
+      last_sync_at: '2026-12-06T00:00:00Z',
+      customers: [{ id: 'c1', name: 'وليد هندي', current_balance: 0 }],
+      products: [],
+      in_progress_invoices: [],
+      recent_invoices: [],
+      collections: [{ id: 'col1', date: '2026-12-05', customer_id: 'c1', customer_name: 'وليد هندي', amount: 2000, method: 'vodafone' }],
+      wallet_ledger: [],
+      factory_payments: [],
+      office_payments: [],
+    },
+    openingBalance: 10000,
+    openingDateYMD: '2026-12-01',
+    distributorGroups: [],
+  });
+
+  // Wallet must reflect ONLY 10000 + 2000 = 12000 (not +9999)
+  assert.equal(report.summary.wallet.botWalletBalance, 12000);
+  assert.equal(report.summary.transfers.matched, 1);
+  assert.equal(report.transfersAudit.length, 1);
+
+  const rec = computeReconciliation({
+    periodYm: '2026-12',
+    orders: [baseOrder({ id: 'O1', message_ts: '2026-12-05T09:00:00+02:00', customer_name: 'وليد هندي', collection_amount: 5000 })],
+    transfers: [activeTransfer, cancelledTransfer],
+    erpCustomers: [{ id: 'c1', name: 'وليد هندي', current_balance: 3000 }],
+    openingBalances: { c1: { id: 'c1', name: 'وليد هندي', phone: '', openingBalance: 0 } },
+    lockedAt: '2026-12-01T00:00:00Z',
+    erpLastSyncAt: '2026-12-06T00:00:00Z',
+    useOpeningSnapshot: true,
+  });
+
+  // Net balance = 5000 - 2000 = 3000 (cancelled 9999 excluded!)
+  assert.equal(rec.rows[0].transfersTotal, 2000);
+  assert.equal(rec.rows[0].netBalance, 3000);
+});

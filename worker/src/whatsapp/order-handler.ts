@@ -94,6 +94,7 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
           groupId: ctx.groupId,
           groupName: ctx.groupName || 'طلبيات وسط الدلتا',
           senderName: ctx.contactName || ctx.sender,
+          originalMsgId: ctx.msgId || '',
           rawMessage: ctx.body,
           detectedReason: 'أمر تعديل/إلغاء طلبية بدون عمل Reply على رسالة الطلبية أو رد البوت',
           proposedReply: guidance,
@@ -164,6 +165,52 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
         senderName: ctx.contactName || ctx.sender,
         groupName: ctx.groupName || 'طلبيات وسط الدلتا',
         changes: changes.length ? changes : [`تأكيد/تحديث: ${ctx.body}`],
+      });
+      return;
+    }
+
+    if (quickCmd.type === 'items' || quickCmd.type === 'address' || quickCmd.type === 'customer') {
+      const changes: string[] = [];
+      const patch: Partial<BotOrder> = {
+        is_edited: true,
+        edited_at: editTimeAr,
+        edit_history: history,
+      };
+      if (quickCmd.type === 'items') {
+        const rep = parsePart1(quickCmd.rawPart1);
+        const oldCnt = (targetOrder.items || []).reduce((s, i) => s + (Number(i.quantity) || 0), 0);
+        const newCnt = (rep.items || []).reduce((s, i) => s + (Number(i.quantity) || 0), 0);
+        if (rep.items.length) patch.items = rep.items;
+        if (rep.weight) patch.weight = rep.weight;
+        if (rep.texture) patch.texture = rep.texture;
+        if (rep.address) patch.address = rep.address;
+        if (rep.gifts.length) patch.gifts = rep.gifts;
+        patch.raw_part1 = quickCmd.rawPart1;
+        changes.push(`تعديل الأصناف (إجمالي العبوات: ${oldCnt} ← ${newCnt})`);
+      } else if (quickCmd.type === 'address') {
+        changes.push(`العنوان: ${targetOrder.address || '-'} ← ${quickCmd.value}`);
+        patch.address = quickCmd.value;
+      } else if (quickCmd.type === 'customer') {
+        changes.push(`العميل: ${targetOrder.customer_name || '-'} ← ${quickCmd.value}`);
+        patch.customer_name = quickCmd.value;
+      }
+      const updated = await db.updateOrder(targetOrder.id, patch);
+      if (updated && ctx.enableOrdersReplies) {
+        await ctx.reply(
+          `✏️ *تم تحديث بيانات الطلبية (تعديل)*\n` +
+            `━━━━━━━━━━━━━━━━━\n` +
+            `📌 *كود الطلب:* \`${updated.id}\`\n` +
+            `👤 *العميل:* ${updated.customer_name || 'عميل'}\n` +
+            changes.map((c) => `🔄 ${c}`).join('\n')
+        );
+      }
+      void sendRecordEditTelegramAlert({
+        recordType: 'order',
+        recordId: targetOrder.id,
+        customerName: (patch.customer_name as string) || targetOrder.customer_name || 'عميل',
+        senderName: ctx.contactName || ctx.sender,
+        groupName: ctx.groupName || 'طلبيات وسط الدلتا',
+        changes,
       });
       return;
     }
@@ -297,6 +344,7 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
           raw_part2: ctx.body,
           part2_msg_id: ctx.msgId || quotedOrder.part2_msg_id,
           is_complete: true,
+          needs_review: false,
           ...(wasComplete
             ? {
                 is_edited: true,
@@ -420,6 +468,7 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
         raw_part2: ctx.body,
         part2_msg_id: ctx.msgId || null,
         is_complete: true,
+        needs_review: false,
       });
       if (updated && ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(updated));
       return;
@@ -549,6 +598,7 @@ export async function flushExpiredPendingOrders(
           groupId: entry.group_id,
           groupName: entry.group_name || 'طلبيات وسط الدلتا',
           senderName: entry.sender_name || entry.sender,
+          originalMsgId: entry.part1_msg_id || '',
           rawMessage: p1.rawPart1 || '',
           detectedReason: `تم إرسال أصناف الطلبية (${saved.customer_name || 'عميل'}) ولم يصل الجزء الثاني (مبلغ التحصيل) خلال مهلة الانتظار`,
           proposedReply: reminderText,

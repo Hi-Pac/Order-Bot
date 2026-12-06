@@ -7,6 +7,7 @@ import {
   parseQuickOrderCommand,
 } from '../parsers/order-parser';
 import {
+  isChatterMessage,
   parseExportedChat,
   parseFactoryOutflow,
   parseQuickTransferCommand,
@@ -54,6 +55,19 @@ test('Quick order commands support Arabic-Indic digits, arrows, multi-field edit
   });
   assert.deepEqual(parseQuickOrderCommand('إلغاء الطلب'), { type: 'cancel' });
   assert.deepEqual(parseQuickOrderCommand('لاغي'), { type: 'cancel' });
+  assert.deepEqual(parseQuickOrderCommand('تعديل العنوان طنطا شارع البحر'), {
+    type: 'address',
+    value: 'طنطا شارع البحر',
+  });
+  assert.deepEqual(parseQuickOrderCommand('تعديل العميل م/ سامي عبدالله'), {
+    type: 'customer',
+    value: 'م/ سامي عبدالله',
+  });
+  const itemsEdit = parseQuickOrderCommand('تعديل\nعدد 10 ش كود G85\nوزن الشكارة 16 ك');
+  assert.equal(itemsEdit?.type, 'items');
+  if (itemsEdit?.type === 'items') {
+    assert.ok(itemsEdit.rawPart1.includes('عدد 10 ش كود G85'));
+  }
 });
 
 test('Quick transfer commands parse amount, channel, customer, and cancel replies accurately', () => {
@@ -164,4 +178,42 @@ test('Exported WhatsApp chat parser extracts multi-line messages', () => {
   assert.equal(msgs[0].dateStr, '22/11/2026');
   assert.equal(msgs[0].sender, 'Ahmed');
   assert.ok(msgs[0].body.includes('3000'));
+});
+
+test('Order-agnostic smart transfer parser handles shuffled lines, missing statement on inflows, and chatter filter', () => {
+  // Shuffled lines: statement & recipient before method, inline amount with currency
+  const shuffledInflow = `تحصيل طلبية النهارده
+المكتب
+فودافون 1
+5200 جنيه
+وارد
+ا/ طارق المنشاوي`;
+  const sRes = parseUnifiedTransfer(shuffledInflow);
+  assert.equal(sRes.isValid, true);
+  assert.equal(sRes.isOutflow, false);
+  assert.equal(sRes.amount, 5200);
+  assert.equal(sRes.methodKey, 'فودافون1');
+  assert.equal(sRes.recipient, 'فودافون 1');
+  assert.equal(sRes.customerName, 'ا/ طارق المنشاوي');
+  assert.equal(sRes.statement, 'تحصيل طلبية النهارده');
+
+  // Incoming transfer WITHOUT optional statement auto-defaults to 'تحصيل / دفعة'
+  const inflowNoNote = `وارد
+م/ خالد عيسى
+فودافون 2
+3400
+المكتب`;
+  const noNoteRes = parseUnifiedTransfer(inflowNoNote);
+  assert.equal(noNoteRes.isValid, true);
+  assert.equal(noNoteRes.isOutflow, false);
+  assert.equal(noNoteRes.amount, 3400);
+  assert.equal(noNoteRes.methodKey, 'فودافون2');
+  assert.equal(noNoteRes.statement, 'تحصيل / دفعة');
+
+  // Chatter filter suppresses short non-financial greetings/acks but never real transfers
+  assert.equal(isChatterMessage('تمام'), true);
+  assert.equal(isChatterMessage('شكراً 👍'), true);
+  assert.equal(isChatterMessage('حاضر يا أستاذ'), true);
+  assert.equal(isChatterMessage('وارد\n5000'), false);
+  assert.equal(isChatterMessage('فودافون 1 3500'), false);
 });

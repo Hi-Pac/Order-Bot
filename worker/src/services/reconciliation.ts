@@ -107,6 +107,7 @@ export function computeReconciliation(params: {
   });
 
   const periodTransfers = transfers.filter((t) => {
+    if (t.status === 'ملغي') return false;
     const ts = new Date(t.message_ts || t.created_at || 0).getTime();
     return ts >= startMs && ts < endMs;
   });

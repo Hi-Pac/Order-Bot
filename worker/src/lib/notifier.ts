@@ -1,5 +1,6 @@
 import { env, isTelegramConfigured } from '../config/env';
 import { BotOrder, BotReceiptAudit } from '../types/models';
+import { findMatchingCustomer, loadErpCache } from './erp-client';
 import { logger } from './logger';
 
 const lastAlertByKey = new Map<string, number>();
@@ -13,7 +14,7 @@ export function escapeTelegramHtml(text: unknown): string {
 
 export async function sendTelegramAlert(
   text: string,
-  options: { dedupeKey?: string; cooldownMs?: number } = {}
+  options: { dedupeKey?: string; cooldownMs?: number; replyMarkup?: Record<string, unknown> } = {}
 ): Promise<{ sent: boolean; reason?: string }> {
   if (!isTelegramConfigured()) {
     return { sent: false, reason: 'Telegram not configured in .env' };
@@ -50,6 +51,7 @@ export async function sendTelegramAlert(
           text,
           parse_mode: 'HTML',
           disable_web_page_preview: true,
+          ...(options.replyMarkup ? { reply_markup: options.replyMarkup } : {}),
         }),
       });
 
@@ -102,9 +104,27 @@ export async function sendReceiptAuditTelegramAlert(audit: BotReceiptAudit): Pro
     `🔗 <a href="https://order-bot.mo-tiger-789.workers.dev">فتح لوحة التدقيق لاعتماد أو مراجعة الحركة</a>`,
   ].filter((x) => x !== '');
 
+  const canQuickApply =
+    audit.audit_status === 'mismatch' &&
+    Boolean(audit.linked_record_id) &&
+    ['transfer', 'outflow'].includes(audit.linked_record_type || '') &&
+    Number(v.amount || 0) > 0;
+
   await sendTelegramAlert(lines.join('\n'), {
     dedupeKey: `receipt_audit:${audit.id}`,
     cooldownMs: 60_000,
+    replyMarkup: canQuickApply
+      ? {
+          inline_keyboard: [
+            [
+              {
+                text: `⚡ اعتمد مبلغ الإيصال (${Number(v.amount).toLocaleString('en-US')} ج.م) وعدّل السجل`,
+                callback_data: `hitl:vapply:${audit.id}`,
+              },
+            ],
+          ],
+        }
+      : undefined,
   });
 }
 
@@ -185,6 +205,33 @@ export async function sendRecordEditTelegramAlert(params: {
   const typeAr = params.recordType === 'order' ? 'طلبية' : params.recordType === 'transfer' ? 'تحويل' : 'منصرف';
   const title = params.actionLabel || `✏️ <b>تعديل على ${typeAr} مسجّلة</b>`;
 
+  // Cross-ERP Edit Guard: warn loudly if this customer already has a recent ERP invoice/collection!
+  let erpMatchNote = `💡 <i>يرجى التأكد من مطابقة التعديل في Elharamain ERP إذا كانت الحركة قد سُجّلت بالفعل.</i>`;
+  try {
+    const cache = await loadErpCache();
+    const cust = findMatchingCustomer(cache.customers || [], params.customerName);
+    if (cust) {
+      const cutoffMs = Date.now() - 4 * 24 * 3600 * 1000;
+      if (params.recordType === 'order') {
+        const erpInv = (cache.recent_invoices || []).find(
+          (i) => i.status !== 'cancelled' && i.customer_id === cust.id && new Date(i.date).getTime() >= cutoffMs
+        );
+        if (erpInv) {
+          erpMatchNote = `🚨 <b>تنبيه ERP هام:</b> توجد فاتورة حديثة للعميل مسجّلة بالفعل في Elharamain ERP (<code>${escapeTelegramHtml(erpInv.serial || erpInv.id)}</code> بمبلغ ${Number(erpInv.net_amount || 0).toLocaleString('en-US')} ج.م) — <b>يلزم مراجعة وتعديل الـ ERP يدوياً!</b>`;
+        }
+      } else if (params.recordType === 'transfer') {
+        const erpCol = (cache.collections || []).find(
+          (c) => c.customer_id === cust.id && new Date(c.date).getTime() >= cutoffMs
+        );
+        if (erpCol) {
+          erpMatchNote = `🚨 <b>تنبيه ERP هام:</b> يوجد تحصيل حديث للعميل مسجّل بالفعل في Elharamain ERP بتاريخ ${escapeTelegramHtml(erpCol.date)} (${Number(erpCol.amount || 0).toLocaleString('en-US')} ج.م) — <b>يلزم مراجعة وتعديل الـ ERP يدوياً!</b>`;
+        }
+      }
+    }
+  } catch {
+    // Non-blocking fallback
+  }
+
   const lines = [
     `${icon} ${title}`,
     '━━━━━━━━━━━━━━━━━',
@@ -196,7 +243,7 @@ export async function sendRecordEditTelegramAlert(params: {
     `📋 <b>تفاصيل التغيير:</b>`,
     ...params.changes.map((c) => `• ${escapeTelegramHtml(c)}`),
     '',
-    `💡 <i>ملاحظة: يرجى التأكد من مطابقة التعديل في Elharamain ERP إذا كانت الحركة قد سُجّلت بالفعل.</i>`,
+    erpMatchNote,
   ];
 
   await sendTelegramAlert(lines.join('\n'), {

@@ -250,3 +250,144 @@ export async function parseOrderWithAiFallback(text: string): Promise<AiOrderFal
     return null;
   }
 }
+
+const AiTransferSchema = z.object({
+  isTransfer: z.boolean(),
+  confidence: z.number().min(0).max(1),
+  movementType: z.enum(['وارد', 'صادر']).default('وارد'),
+  customerName: z.string().default(''),
+  amount: z.number().nonnegative().default(0),
+  methodKey: z.enum(['فودافون1', 'فودافون2', 'محفظة', 'انستاباي', 'بنكي', 'نقدي', 'شيك', '']).default(''),
+  recipient: z.string().default(''),
+  statement: z.string().default(''),
+});
+
+export interface AiTransferFallbackResult {
+  movementType: 'وارد' | 'صادر';
+  isOutflow: boolean;
+  customerName: string;
+  amount: number;
+  methodKey: string;
+  method: string;
+  recipient: string;
+  channel: string;
+  accountType: string;
+  statement: string;
+  confidence: number;
+  needsReview: boolean;
+}
+
+const BASE_TRANSFER_AI_PROMPT = `أنت محلل تحويلات مالية خبير لفرع "وسط الدلتا" لشركة الحرمين للدهانات.
+اقرأ رسالة الواتساب التالية (قد تكون سطورها غير مرتبة أو بصيغة حرة) وحدد هل هي إشعار تحويل/منصرف مالي حقيقي أم مجرد دردشة.
+الحسابات المعروفة:
+- فودافون1 (خط 1 المكتب: 01015013929) | فودافون2 (خط 2 المكتب: 01010632760) | محفظة (محفظة المكتب)
+- أ/ محمد أبو العز (01099009123) | أ/ محمد عادل (01007700721 / 01019800238)
+- المصنع (تحويل بنكي مباشر أو منصرف صادر للمصنع)
+
+أعد JSON فقط بدون markdown:
+{
+  "isTransfer": true/false,
+  "confidence": 0.0-1.0,
+  "movementType": "وارد" | "صادر",
+  "customerName": "اسم العميل أو الراسل",
+  "amount": 0,
+  "methodKey": "فودافون1" | "فودافون2" | "محفظة" | "انستاباي" | "بنكي" | "نقدي" | "شيك" | "",
+  "recipient": "فودافون 1 | فودافون 2 | محفظة المكتب | أ/ محمد أبو العز | أ/ محمد عادل | المصنع",
+  "statement": "البيان أو تحصيل / دفعة"
+}
+قواعد: لا تضع رقم هاتف (01xxxxxxxxx) كمبلغ أبداً. إذا كانت الرسالة مجرد سؤال أو دردشة أو ملخص إجمالي لعدة تحويلات اجعل isTransfer = false.`;
+
+export async function parseTransferWithAiFallback(text: string): Promise<AiTransferFallbackResult | null> {
+  if (!isGeminiConfigured()) return null;
+  const trimmed = (text || '').trim();
+  if (trimmed.length < 10) return null;
+  const norm = normalizeArabicDigits(trimmed);
+  const noPhones = norm.replace(/01[0125]\d{8}/g, ' ');
+  if (!/\d{2,7}/.test(noPhones)) return null;
+
+  try {
+    const dynamicStyle = await buildDynamicEmployeeStyleContext();
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_TEXT_MODEL}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              {
+                text: `${BASE_TRANSFER_AI_PROMPT}${dynamicStyle ? `\n${dynamicStyle.slice(0, 1500)}` : ''}\n\nرسالة التحويل:\n"""\n${norm}\n"""`,
+              },
+            ],
+          },
+        ],
+        generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
+      }),
+    });
+    if (!response.ok) return null;
+
+    const json = (await response.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const rawJson = json.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    if (!rawJson) return null;
+
+    const cleaned = rawJson.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+    const parsed = AiTransferSchema.parse(JSON.parse(cleaned));
+    if (!parsed.isTransfer || parsed.confidence < 0.72 || parsed.amount <= 0) return null;
+
+    const methodMap: Record<string, string> = {
+      فودافون1: 'فودافون كاش',
+      فودافون2: 'فودافون كاش',
+      محفظة: 'فودافون كاش',
+      انستاباي: 'إنستاباي',
+      بنكي: 'تحويل بنكي',
+      نقدي: 'نقدي',
+      شيك: 'شيك',
+    };
+    const isOutflow = parsed.movementType === 'صادر';
+    const rec =
+      parsed.recipient ||
+      (parsed.methodKey === 'فودافون1' ? 'فودافون 1' : parsed.methodKey === 'فودافون2' ? 'فودافون 2' : 'محفظة المكتب');
+    const accountType =
+      parsed.methodKey === 'فودافون1'
+        ? 'محفظة_المكتب_1'
+        : parsed.methodKey === 'فودافون2'
+          ? 'محفظة_المكتب_2'
+          : rec.includes('أبو العز') || rec.includes('ابو العز')
+            ? 'محمد_ابوالعز'
+            : rec.includes('عادل')
+              ? 'محمد_عادل'
+              : rec.includes('مصنع')
+                ? 'مصنع'
+                : 'محفظة_المكتب';
+    const channel =
+      parsed.methodKey === 'فودافون1'
+        ? 'فودافون كاش - خط 1'
+        : parsed.methodKey === 'فودافون2'
+          ? 'فودافون كاش - خط 2'
+          : rec.includes('أبو العز') || rec.includes('ابو العز')
+            ? 'أ/ محمد أبو العز'
+            : rec.includes('عادل')
+              ? 'أ/ محمد عادل'
+              : methodMap[parsed.methodKey] || 'فودافون كاش';
+
+    return {
+      movementType: parsed.movementType,
+      isOutflow,
+      customerName: parsed.customerName || (isOutflow ? 'محفظة المكتب' : 'عميل'),
+      amount: parsed.amount,
+      methodKey: parsed.methodKey,
+      method: methodMap[parsed.methodKey] || 'فودافون كاش',
+      recipient: rec,
+      channel,
+      accountType,
+      statement: parsed.statement || (isOutflow ? 'دفعة للمصنع' : 'تحصيل / دفعة'),
+      confidence: parsed.confidence,
+      needsReview: parsed.confidence < 0.9,
+    };
+  } catch (err) {
+    logger.warn({ err }, 'Gemini AI transfer fallback failed safely');
+    return null;
+  }
+}

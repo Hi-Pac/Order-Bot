@@ -6,6 +6,7 @@ import {
   generateSmartFinancialId,
   getMethodTag,
   normalizeAlef,
+  normalizeArabicName,
 } from '../parsers/normalize';
 import {
   AuditResolutionEntry,
@@ -380,6 +381,33 @@ export const db = {
     return (data as BotTransfer) || null;
   },
 
+  async findRecentTransferByCustomer(
+    customerName: string,
+    messageTsIso: string,
+    withinMinutes = 10
+  ): Promise<BotTransfer | null> {
+    const normTarget = normalizeArabicName(customerName);
+    if (!normTarget || normTarget.length < 3) return null;
+    const baseMs = new Date(messageTsIso).getTime() || Date.now();
+    const since = new Date(baseMs - withinMinutes * 60 * 1000).toISOString();
+    const until = new Date(baseMs + 2 * 60 * 1000).toISOString();
+    const { data } = await getBotSupabase()
+      .from('bot_transfers')
+      .select('*')
+      .neq('status', 'ملغي')
+      .gte('message_ts', since)
+      .lte('message_ts', until)
+      .order('message_ts', { ascending: false })
+      .limit(30);
+    for (const row of (data || []) as BotTransfer[]) {
+      const rn = normalizeArabicName(row.customer_name || '');
+      if (rn && (rn === normTarget || rn.includes(normTarget) || normTarget.includes(rn))) {
+        return row;
+      }
+    }
+    return null;
+  },
+
   async saveTransfer(trf: Partial<BotTransfer> & { message_ts: string; amount: number }): Promise<BotTransfer> {
     const sb = getBotSupabase();
     if (trf.whatsapp_msg_id) {
@@ -658,6 +686,16 @@ export const db = {
       .single();
     if (error) throw error;
     return data as BotReceiptAudit;
+  },
+
+  async findReceiptAuditByMsgId(msgId: string): Promise<BotReceiptAudit | null> {
+    if (!msgId) return null;
+    const { data } = await getBotSupabase()
+      .from('bot_receipt_audits')
+      .select('*')
+      .eq('whatsapp_msg_id', msgId)
+      .maybeSingle();
+    return (data as BotReceiptAudit) || null;
   },
 
   async getReceiptAuditById(id: string): Promise<BotReceiptAudit | null> {

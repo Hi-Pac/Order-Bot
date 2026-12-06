@@ -58,8 +58,8 @@ app.listen(env.PORT, () => {
   logger.info({ port: env.PORT, env: env.NODE_ENV }, 'Order & Transfer Bot Worker V2 started');
   void whatsappManager.init();
 
-  startTelegramCallbackPoller(async (groupId, text) => {
-    await whatsappManager.sendTestMessage(groupId, text);
+  startTelegramCallbackPoller(async (groupId, text, quoteMsgId) => {
+    await whatsappManager.sendTestMessage(groupId, text, quoteMsgId);
   });
 
   if (isErpConfigured()) {

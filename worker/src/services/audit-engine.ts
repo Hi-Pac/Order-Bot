@@ -463,6 +463,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
   // ============================================================================
   const allBotTransfers = input.transfers
     .filter((t) => {
+      if (t.status === 'ملغي') return false;
       const cn = (t.customer_name || '').trim();
       return Boolean(cn && !cn.includes('أبو العز') && !cn.includes('ابو العز') && !cn.includes('محمد عادل'));
     })
@@ -978,6 +979,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
   let botOfficeIn = 0;
   let botDirectBankFactory = 0;
   for (const t of input.transfers) {
+    if (t.status === 'ملغي') continue;
     const ymd = toCairoYMD(t.message_ts || t.created_at);
     if (ymd && ymd >= walletStartYMD && isOfficeWalletTransfer(t)) {
       botOfficeIn += Number(t.amount) || 0;

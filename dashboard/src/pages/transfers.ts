@@ -126,10 +126,12 @@ export function renderTransfersTab(
     return true;
   });
 
-  const totalAmount = filtered.reduce((s, t) => s + (Number(t.amount) || 0), 0);
+  const totalAmount = filtered
+    .filter((t) => t.status !== 'ملغي')
+    .reduce((s, t) => s + (Number(t.amount) || 0), 0);
   const wallet = computeOfficeWalletLive(state.all, outflows, openingBalance);
   const instaTotal = filtered
-    .filter((t) => (t.method || '').includes('إنستا'))
+    .filter((t) => t.status !== 'ملغي' && (t.method || '').includes('إنستا'))
     .reduce((s, t) => s + (Number(t.amount) || 0), 0);
 
   container.innerHTML = `

@@ -20,6 +20,7 @@ export function computeOfficeWalletLive(
 ): { opening: number; inTotal: number; outTotal: number; balance: number } {
   let inTotal = 0;
   for (const t of transfers) {
+    if (t.status === 'ملغي') continue;
     const ymd = toCairoYmd(t.message_ts);
     if (ymd && ymd < openingDateYmd) continue;
     const r = (t.recipient || '').toLowerCase();

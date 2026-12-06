@@ -185,8 +185,8 @@ apiRouter.post('/hitl/decide', async (req, res) => {
       res.status(400).json({ success: false, error: 'id و action (apr/rej/ign) مطلوبان' });
       return;
     }
-    const result = await decidePendingApproval(id, action, 'لوحة التحكم', async (groupId, text) => {
-      await whatsappManager.sendTestMessage(groupId, text);
+    const result = await decidePendingApproval(id, action, 'لوحة التحكم', async (groupId, text, quoteMsgId) => {
+      await whatsappManager.sendTestMessage(groupId, text, quoteMsgId);
     });
     res.json({ success: result.ok, ...result });
   } catch (err) {

@@ -79,6 +79,7 @@ export class WhatsAppManager {
   private pendingBareMedia = new Map<string, { timer: NodeJS.Timeout; timestamp: number }>();
   private recentGroupMedia = new Map<string, Array<{ payload: MediaDownloadPayload; timestamp: number }>>();
   private lastGapBackfillByGroup = new Map<string, number>();
+  private incomingMsgCache = new Map<string, proto.IWebMessageInfo>();
   private maintenanceTimer: NodeJS.Timeout | null = null;
 
   public startMaintenanceLoop(): void {
@@ -392,7 +393,11 @@ export class WhatsAppManager {
     const groupName = this.groupNameCache.get(jid) || '';
 
     const isOrders = jid === settings.orders_group_id || groupName === settings.orders_group_name;
-    const isTransfers = jid === settings.transfers_group_id || groupName.includes('تحويلات');
+    const isTransfers =
+      jid === settings.transfers_group_id ||
+      jid === settings.factory_transfers_group_id ||
+      groupName.includes('تحويلات') ||
+      groupName.includes('تحويل فودافون');
 
     if (isOrders && newBody) {
       const canReply =
@@ -466,31 +471,76 @@ export class WhatsAppManager {
       actionsTaken.push('تم حذف طلبية مؤقتة (Part 1 لم تكتمل بعد)');
     }
 
-    // 2. Saved Order (Part 1 deleted -> auto-cancel per policy; Part 2 only -> keep order & note!)
+    // 2. Saved Order (Part 1 deleted -> auto-cancel; Part 2 ONLY -> zero collection & 5-min reminder!)
     const existingOrder = await db.findOrderByMessageId(revokedId).catch(() => null);
     if (existingOrder) {
       if (existingOrder.part1_msg_id === revokedId && existingOrder.status !== 'ملغي') {
         await db.updateOrder(existingOrder.id, { status: 'ملغي', is_edited: true });
         actionsTaken.push(`تم إلغاء الطلبية ${existingOrder.id} (${existingOrder.customer_name}) تلقائياً بسبب حذف رسالتها`);
       } else if (existingOrder.part2_msg_id === revokedId) {
-        actionsTaken.push(`حذف الموظف رسالة التحصيل (Part 2) للطلبية ${existingOrder.id} — تم الإبقاء على الطلبية بانتظار التعديل`);
+        const prevAmt = Number(existingOrder.collection_amount) || 0;
+        await db.updateOrder(existingOrder.id, {
+          collection_amount: 0,
+          is_complete: false,
+          needs_review: true,
+          raw_part2: '[تم حذف رسالة التحصيل]',
+          is_edited: true,
+        });
+        actionsTaken.push(
+          `حذف الموظف رسالة التحصيل (Part 2 — كان ${prevAmt} ج.م) للطلبية ${existingOrder.id} ← تم تصفير التحصيل مؤقتاً بانتظار التحصيل الجديد`
+        );
+        // 5-minute safety check: alert owner on Telegram if employee forgets to send replacement Part 2!
+        const orderIdToWatch = existingOrder.id;
+        const custToWatch = existingOrder.customer_name || 'عميل';
+        setTimeout(async () => {
+          try {
+            const latest = await db.getOrderById(orderIdToWatch);
+            if (latest && latest.status !== 'ملغي' && Number(latest.collection_amount || 0) === 0) {
+              await sendTelegramAlert(
+                `⏳ <b>تنبيه متابعة (بعد 5 دقائق):</b>\n` +
+                  `الموظف <b>${senderName}</b> حذف رسالة التحصيل للطلبية <code>${orderIdToWatch}</code> (${custToWatch}) ولم يُرسل مبلغ تحصيل بديل حتى الآن!`,
+                { dedupeKey: `missing_part2_after_del:${orderIdToWatch}`, cooldownMs: 60_000 }
+              );
+            }
+          } catch {}
+        }, 5 * 60 * 1000);
       }
     }
 
-    // 3. Saved Transfer or Outflow -> NEVER auto-delete financial records! Keep safe & alert owner.
+    // 3. Saved Transfer or Outflow -> NEVER auto-delete financial records! Flag needs_review & keep safe.
     const existingTrf = await db.findTransferByMessageId(revokedId).catch(() => null);
     if (existingTrf) {
-      actionsTaken.push(`الرسالة تخص التحويل ${existingTrf.id} (${existingTrf.customer_name} — ${existingTrf.amount} ج.م) — تم الاحتفاظ بالسجل المالي لحين مراجعتك`);
+      await db.updateTransfer(existingTrf.id, { needs_review: true }).catch(() => {});
+      actionsTaken.push(
+        `حذف الموظف نص التحويل ${existingTrf.id} (${existingTrf.customer_name} — ${existingTrf.amount} ج.م) — تم الاحتفاظ بالسجل المالي وتعليمه للمراجعة`
+      );
     }
     const existingOut = await db.findOutflowByMessageId(revokedId).catch(() => null);
     if (existingOut) {
-      actionsTaken.push(`الرسالة تخص المنصرف ${existingOut.id} (${existingOut.amount} ج.م) — تم الاحتفاظ بالسجل المالي لحين مراجعتك`);
+      actionsTaken.push(
+        `حذف الموظف نص المنصرف ${existingOut.id} (${existingOut.amount} ج.م) — تم الاحتفاظ بالسجل المالي لحين مراجعتك`
+      );
+    }
+
+    // 4. Separate Receipt Image deleted while its linked Transfer/Outflow text remains!
+    let warningKind: 'deleted_message_warning' | 'deleted_receipt_image' = 'deleted_message_warning';
+    const linkedReceiptAudit = await db.findReceiptAuditByMsgId(revokedId).catch(() => null);
+    if (linkedReceiptAudit && linkedReceiptAudit.linked_record_id && !existingTrf && !existingOut) {
+      warningKind = 'deleted_receipt_image';
+      if (linkedReceiptAudit.linked_record_type === 'transfer') {
+        await db.updateTransfer(linkedReceiptAudit.linked_record_id, { has_media: false, needs_review: true }).catch(() => {});
+      } else if (linkedReceiptAudit.linked_record_type === 'outflow') {
+        await db.updateOutflow(linkedReceiptAudit.linked_record_id, { has_receipt: false }).catch(() => {});
+      }
+      actionsTaken.push(
+        `حذف الموظف صورة الإيصال المرتبطة بالحركة ${linkedReceiptAudit.linked_record_id} مع بقاء النص — تم تعليم الحركة للمراجعة`
+      );
     }
 
     if (isHistory) return;
 
     const warningText =
-      `⚠️ *تنبيه هام: يُمنع حذف أي رسالة في الجروب!*\n` +
+      `⚠️ *تنبيه هام: يُمنع حذف أي رسالة أو إيصال في الجروب!*\n` +
       `━━━━━━━━━━━━━━━━━\n` +
       `📌 لتعديل أو إلغاء أي طلبية أو تحويل، يُرجى عدم حذف الرسالة أبداً، والاكتفاء بعمل *رد (Reply)* على الرسالة الأصلية أو على رسالة تأكيد البوت وكتابة:\n` +
       `• \`تعديل\` + البيان الجديد (مثال: \`تعديل 540\` أو \`تعديل الهاتف 010...\`)\n` +
@@ -502,7 +552,7 @@ export class WhatsAppManager {
     ];
 
     await requestEmployeeWarningApproval({
-      kind: 'deleted_message_warning',
+      kind: warningKind,
       groupId: jid,
       groupName: resolvedGroupName,
       senderName,
@@ -589,6 +639,13 @@ export class WhatsAppManager {
     const contactName = m.pushName || sender;
     const fromMe = Boolean(m.key?.fromMe);
     const msgId = m.key?.id || '';
+    if (msgId && !isHistory) {
+      this.incomingMsgCache.set(msgId, m);
+      if (this.incomingMsgCache.size > 250) {
+        const oldestKey = this.incomingMsgCache.keys().next().value;
+        if (oldestKey) this.incomingMsgCache.delete(oldestKey);
+      }
+    }
 
     const isTransfersGroup = settings.transfers_group_id
       ? jid === settings.transfers_group_id
@@ -915,9 +972,18 @@ export class WhatsAppManager {
     return { success: true, message: 'جاري إعادة تشغيل محرك البوت...' };
   }
 
-  public async sendTestMessage(targetJid: string, text: string) {
+  public async sendTestMessage(targetJid: string, text: string, quoteMsgId?: string) {
     if (!this.sock || this.status !== 'CONNECTED') throw new Error('البوت غير متصل حالياً بواتساب');
     if (!targetJid) throw new Error('لم يتم تحديد معرف الجروب أو الرقم');
+    const quoted = quoteMsgId ? this.incomingMsgCache.get(quoteMsgId) : undefined;
+    if (quoted) {
+      try {
+        await this.sock.sendMessage(targetJid, { text }, { quoted: quoted as Parameters<WASocket['sendMessage']>[2] extends { quoted?: infer Q } ? Q : never });
+        return { success: true, message: 'تم إرسال الرد (Quote) بنجاح' };
+      } catch {
+        // Fallback to normal group message if quoted message expired
+      }
+    }
     await this.sock.sendMessage(targetJid, { text });
     return { success: true, message: 'تم إرسال الرسالة التجريبية بنجاح' };
   }

@@ -3,13 +3,16 @@ import { env, isBotSupabaseConfigured, isTelegramConfigured } from '../config/en
 import { logger } from '../lib/logger';
 import { escapeTelegramHtml } from '../lib/notifier';
 import { getBotSupabase } from '../lib/supabase';
+import { applyReceiptAuditAmount } from './vision-audit';
 
 export type HitlWarningKind =
   | 'transfer_rejection'
   | 'bare_media_warning'
   | 'order_missing_part2'
   | 'deleted_message_warning'
+  | 'deleted_receipt_image'
   | 'edit_missing_reply_warning'
+  | 'near_duplicate_transfer'
   | 'test_preview';
 
 export type HitlDecision = 'approved' | 'rejected_not_issue' | 'ignored';
@@ -25,6 +28,7 @@ export interface HitlPendingApproval {
   groupId: string;
   groupName: string;
   senderName: string;
+  originalMsgId?: string;
   rawMessage: string;
   detectedReason: string;
   proposedReply: string;
@@ -196,8 +200,12 @@ function formatKindLabel(kind: HitlWarningKind): string {
       return '📦 طلبية ناقصة مبلغ التحصيل (الجزء الثاني)';
     case 'deleted_message_warning':
       return '🗑️ مخالفة: موظف مسح رسالة من الجروب!';
+    case 'deleted_receipt_image':
+      return '🖼️ تنبيه: موظف مسح صورة الإيصال مع بقاء النص!';
     case 'edit_missing_reply_warning':
       return '✏️ أمر تعديل بدون عمل Reply على الرسالة الأصلية';
+    case 'near_duplicate_transfer':
+      return '🔁 تكرار قريب بدون إيصال ثانٍ (خلال 10 دقائق)';
     case 'test_preview':
       return '🧪 بطاقة مراجعة تجريبية (لن تُرسل لأي جروب واتساب)';
     default:
@@ -263,6 +271,7 @@ export async function requestEmployeeWarningApproval(params: {
   groupId: string;
   groupName: string;
   senderName: string;
+  originalMsgId?: string;
   rawMessage: string;
   detectedReason: string;
   proposedReply: string;
@@ -286,6 +295,7 @@ export async function requestEmployeeWarningApproval(params: {
     groupId: params.groupId,
     groupName: params.groupName,
     senderName: params.senderName,
+    originalMsgId: params.originalMsgId || '',
     rawMessage: params.rawMessage,
     detectedReason: params.detectedReason,
     proposedReply: params.proposedReply,
@@ -352,7 +362,7 @@ export async function sendTestApprovalCard(): Promise<{ sent: boolean; approvalI
   return { sent: res.queuedForApproval, approvalId: res.approvalId };
 }
 
-export type SendWaGroupFn = (groupId: string, text: string) => Promise<void>;
+export type SendWaGroupFn = (groupId: string, text: string, quoteMsgId?: string) => Promise<void>;
 
 export async function decidePendingApproval(
   id: string,
@@ -403,7 +413,11 @@ export async function decidePendingApproval(
   if (action === 'apr') {
     decision = 'approved';
     if (item.kind !== 'test_preview' && item.groupId) {
-      await sendWaFn(item.groupId, item.proposedReply);
+      const replyBody =
+        item.senderName && !item.proposedReply.includes(item.senderName)
+          ? `👤 *(${item.senderName})*\n${item.proposedReply}`
+          : item.proposedReply;
+      await sendWaFn(item.groupId, replyBody, item.originalMsgId || undefined);
       stamp = `✅ <b>تم الاعتماد وإرسال التوجيه للموظف على واتساب</b> (بواسطة ${escapeTelegramHtml(decidedBy)})`;
       toastMsg = '✅ تم الاعتماد وإرسال التوجيه للموظف!';
     } else {
@@ -489,6 +503,7 @@ export function startTelegramCallbackPoller(sendWaFn: SendWaGroupFn): void {
               id: string;
               from?: { first_name?: string; username?: string };
               data?: string;
+              message?: { chat?: { id?: number | string }; message_id?: number; text?: string };
             };
           }>;
         };
@@ -499,20 +514,49 @@ export function startTelegramCallbackPoller(sendWaFn: SendWaGroupFn): void {
           if (!cb?.data || !cb.data.startsWith('hitl:')) continue;
 
           const parts = cb.data.split(':');
-          const action = parts[1] as 'apr' | 'rej' | 'ign';
-          const approvalId = parts[2];
-          if (!approvalId || !['apr', 'rej', 'ign'].includes(action)) continue;
+          const action = parts[1];
+          const targetId = parts[2];
+          if (!targetId) continue;
+
+          if (action === 'vapply') {
+            try {
+              const applied = await applyReceiptAuditAmount(targetId);
+              await telegramApi('answerCallbackQuery', {
+                callback_query_id: cb.id,
+                text: `✅ تم اعتماد ${applied.appliedAmount} ج.م وتحديث ${applied.updatedRecordId}!`,
+                show_alert: false,
+              });
+              if (cb.message?.chat?.id && cb.message?.message_id) {
+                await telegramApi('editMessageText', {
+                  chat_id: cb.message.chat.id,
+                  message_id: cb.message.message_id,
+                  text: `${cb.message.text || ''}\n\n━━━━━━━━━━━━━━━━━\n⚡ <b>تم اعتماد مبلغ الإيصال (${applied.appliedAmount.toLocaleString('en-US')} ج.م) وتحديث السجل <code>${escapeTelegramHtml(applied.updatedRecordId)}</code> بنجاح ✅</b>`,
+                  parse_mode: 'HTML',
+                  reply_markup: { inline_keyboard: [] },
+                });
+              }
+            } catch (err) {
+              await telegramApi('answerCallbackQuery', {
+                callback_query_id: cb.id,
+                text: err instanceof Error ? err.message.slice(0, 180) : 'تعذر اعتماد المبلغ',
+                show_alert: true,
+              });
+            }
+            continue;
+          }
+
+          if (!['apr', 'rej', 'ign'].includes(action)) continue;
 
           const actor = cb.from?.first_name || cb.from?.username || 'المدير';
           try {
-            const result = await decidePendingApproval(approvalId, action, actor, sendWaFn);
+            const result = await decidePendingApproval(targetId, action as 'apr' | 'rej' | 'ign', actor, sendWaFn);
             await telegramApi('answerCallbackQuery', {
               callback_query_id: cb.id,
               text: result.message.slice(0, 190),
               show_alert: false,
             });
           } catch (err) {
-            logger.error({ err, approvalId, action }, 'Failed processing Telegram HITL button');
+            logger.error({ err, targetId, action }, 'Failed processing Telegram HITL button');
             await telegramApi('answerCallbackQuery', {
               callback_query_id: cb.id,
               text: 'حدث خطأ أثناء تنفيذ القرار، حاول مرة أخرى',

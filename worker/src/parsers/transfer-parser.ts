@@ -31,6 +31,32 @@ export function isSummaryTransferMessage(text: string): boolean {
   );
 }
 
+/**
+ * Filters pure non-financial group chatter ("تمام"، "شكراً"، "👍"، short questions with no numbers/methods)
+ * so the Transfers group doesn't flood Telegram with false rejection cards.
+ */
+export function isChatterMessage(text: string): boolean {
+  const norm = normalizeArabicDigits(cleanText(text)).trim();
+  if (!norm) return true;
+  if (/^(?:تمام|تم|حاضر|شكرا|شكراً|الله ينور|تسلم|وصل|وصلت|ماشي|ماشى|اوك|ok|👍|👌|✅|❤️|🙏|صباح الخير|مساء الخير|السلام عليكم|وعليكم السلام)+[\s!?.،]*$/i.test(norm)) {
+    return true;
+  }
+  const hasAmount = /\b\d{2,7}(?:\.\d+)?\b/.test(norm);
+  const hasFinancialKeyword = /(?:وارد|صادر|منصرف|فو?ا?د[ا]?فون|انستا|إنستا|instapay|بنك|محفظ[ةه]|كاش|نقد[يى]|شيك|تحويل|عربون|تحصيل|تعديل|إلغاء|الغاء|لاغي)/i.test(norm);
+  if (!hasAmount && !hasFinancialKeyword && norm.length < 120) {
+    return true;
+  }
+  return false;
+}
+
+function looksLikeStatementLine(s: string): boolean {
+  return /(?:تحصيل|عربون|مديوني[ةه]|تسديد|دفعة|دفعه|استلمت|لم\s*تخرج|تحت\s*الحساب|باقي|مقدم|إكرامي[ةه]|اكرامي[ةه]|مرتجع|توريد|فاتور[ةه]|طلبي[ةه]|حساب|شغل)/i.test(s);
+}
+
+function looksLikeKnownAccountLine(s: string): boolean {
+  return /(?:المكتب|مكتب|المصنع|مصنع|أبو\s*العز|ابو\s*العز|محمد\s*عادل|محفظ[ةه]|خزين[ةه]|01099009123|01007700721|01019800238|01015013929|01010632760)/i.test(s);
+}
+
 export interface UnifiedTransferResult {
   isValid: boolean;
   movementType: 'وارد' | 'صادر' | '';
@@ -199,8 +225,8 @@ export function parseUnifiedTransfer(text: string): UnifiedTransferResult {
     }
   }
 
-  const isBareMode = !typeRaw && !methodRaw && !senderRaw && lines.length >= 4;
-  if (isBareMode || (lines.length >= 4 && (!methodRaw || !amountRaw || !senderRaw || !recipientRaw))) {
+  const isBareMode = !typeRaw && !methodRaw && !senderRaw && lines.length >= 3;
+  if (isBareMode || (lines.length >= 3 && (!methodRaw || !amountRaw || !senderRaw || !recipientRaw || !statementRaw))) {
     const unassigned: Array<{ original: string; clean: string; index: number }> = [];
     for (let i = 0; i < lines.length; i++) {
       if (matchedIndices.has(i)) continue;
@@ -209,33 +235,58 @@ export function parseUnifiedTransfer(text: string): UnifiedTransferResult {
       unassigned.push({ original: l, clean: cleaned, index: i });
     }
 
-    if (!typeRaw && unassigned.length > 0) {
-      const first = unassigned[0].clean.toLowerCase();
-      if (first.includes('وارد')) {
-        typeRaw = 'وارد';
-        unassigned.shift();
-      } else if (first.includes('صادر') || first.includes('منصرف')) {
-        typeRaw = 'صادر';
-        unassigned.shift();
+    // 1. Detect movement type (وارد / صادر) from ANY line (order-agnostic!)
+    if (!typeRaw) {
+      for (let i = 0; i < unassigned.length; i++) {
+        const lower = unassigned[i].clean.toLowerCase();
+        if (/^(?:وارد|تحويل\s*وارد)$/.test(lower) || (i === 0 && lower.includes('وارد'))) {
+          typeRaw = 'وارد';
+          unassigned.splice(i, 1);
+          break;
+        }
+        if (/^(?:صادر|منصرف|تحويل\s*صادر)$/.test(lower) || (i === 0 && (lower.includes('صادر') || lower.includes('منصرف')))) {
+          typeRaw = 'صادر';
+          unassigned.splice(i, 1);
+          break;
+        }
       }
     }
 
+    // 2. Detect Amount (pure number line first, then inline "5000 ج / 5000 فودافون 1" ignoring phone numbers)
     if (!amountRaw) {
       for (let i = 0; i < unassigned.length; i++) {
-        const match = unassigned[i].clean.match(/^([0-9]+(?:\.[0-9]+)?)\s*(?:ج|جنيه|ج\.م)?$/);
+        const match = unassigned[i].clean.match(/^([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s*(?:ج|جنيه|ج\.م)?$/);
         if (match) {
-          const val = parseFloat(match[1]);
-          if (val > 0 && !/^01[0125]\d{8}$/.test(match[1])) {
-            amountRaw = match[1];
+          const cleanNum = match[1].replace(/,/g, '');
+          const val = parseFloat(cleanNum);
+          if (val > 0 && !/^01[0125]\d{8}$/.test(cleanNum)) {
+            amountRaw = cleanNum;
             unassigned.splice(i, 1);
             break;
           }
         }
       }
+      if (!amountRaw) {
+        for (let i = 0; i < unassigned.length; i++) {
+          const noPhone = unassigned[i].clean.replace(/01[0125]\d{8}/g, ' ');
+          const mInline = noPhone.match(/(?:^|\s)([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s*(?:ج|جنيه|ج\.م)?(?:\s|$)/);
+          if (mInline) {
+            const cleanNum = mInline[1].replace(/,/g, '');
+            const val = parseFloat(cleanNum);
+            if (val >= 10 && val < 10_000_000) {
+              amountRaw = cleanNum;
+              const leftover = unassigned[i].clean.replace(mInline[0], ' ').replace(/\s+/g, ' ').trim();
+              if (leftover.length >= 2) unassigned[i].clean = leftover;
+              else unassigned.splice(i, 1);
+              break;
+            }
+          }
+        }
+      }
     }
 
+    // 3. Detect Payment Method (Pass 1 exact line, Pass 2 substring)
     if (!methodRaw) {
-      // Pass 1: Prefer exact payment method lines (e.g. "انستاباي") over partial matches in sender names (e.g. "محفظة المكتب")
       for (let i = 0; i < unassigned.length; i++) {
         const matched = matchPaymentMethod(unassigned[i].clean, true);
         if (matched) {
@@ -244,19 +295,67 @@ export function parseUnifiedTransfer(text: string): UnifiedTransferResult {
           break;
         }
       }
-      // Pass 2: Substring fallback only if no exact payment method line was found
       if (!methodRaw) {
         for (let i = 0; i < unassigned.length; i++) {
           const matched = matchPaymentMethod(unassigned[i].clean, false);
           if (matched) {
             methodRaw = matched.key;
-            unassigned.splice(i, 1);
+            // Keep line if it ALSO contains a person/account name (e.g. "فودافون أ محمد ابو العز")
+            if (!looksLikeKnownAccountLine(unassigned[i].clean) || unassigned[i].clean.length <= 14) {
+              unassigned.splice(i, 1);
+            }
             break;
           }
         }
       }
     }
 
+    // 4. Semantic Classification of remaining lines (order-agnostic!)
+    const isOutHint = typeRaw.includes('صادر') || typeRaw.includes('منصرف');
+
+    // 4a. Extract Statement/Purpose line regardless of where employee placed it
+    if (!statementRaw) {
+      for (let i = unassigned.length - 1; i >= 0; i--) {
+        if (looksLikeStatementLine(unassigned[i].clean) && !looksLikeKnownAccountLine(unassigned[i].clean)) {
+          statementRaw = unassigned[i].clean;
+          unassigned.splice(i, 1);
+          break;
+        }
+      }
+    }
+
+    // 4b. Extract Known Account / Recipient line regardless of where employee placed it
+    if (isOutHint) {
+      // For outflows: "المصنع" is recipient; wallet/rep account is sender
+      if (!recipientRaw) {
+        for (let i = 0; i < unassigned.length; i++) {
+          if (/مصنع/i.test(unassigned[i].clean)) {
+            recipientRaw = unassigned[i].clean;
+            unassigned.splice(i, 1);
+            break;
+          }
+        }
+      }
+      if (!senderRaw) {
+        for (let i = 0; i < unassigned.length; i++) {
+          if (looksLikeKnownAccountLine(unassigned[i].clean)) {
+            senderRaw = unassigned[i].clean;
+            unassigned.splice(i, 1);
+            break;
+          }
+        }
+      }
+    } else if (!recipientRaw) {
+      for (let i = 0; i < unassigned.length; i++) {
+        if (looksLikeKnownAccountLine(unassigned[i].clean)) {
+          recipientRaw = unassigned[i].clean;
+          unassigned.splice(i, 1);
+          break;
+        }
+      }
+    }
+
+    // 4c. Assign remaining lines cleanly (customer/sender first, then recipient, then statement)
     if (!senderRaw && unassigned.length > 0) senderRaw = unassigned.shift()!.clean;
     if (!recipientRaw && unassigned.length > 0) recipientRaw = unassigned.shift()!.clean;
     if (!statementRaw && unassigned.length > 0) statementRaw = unassigned.map((u) => u.clean).join(' - ');
@@ -312,14 +411,22 @@ export function parseUnifiedTransfer(text: string): UnifiedTransferResult {
   }
 
   if (!recipientRaw || recipientRaw.length < 2) {
-    missing.push('المرسل إليه');
-    errors.push('المرسل إليه غير محدد (المستلم)');
+    if (!isOutflow && matchedMethod && (methodKey === 'فودافون1' || methodKey === 'فودافون2' || methodKey === 'بنكي')) {
+      recipientRaw = matchedMethod.recipientLabel;
+    } else {
+      missing.push('المرسل إليه');
+      errors.push('المرسل إليه غير محدد (المستلم)');
+    }
   }
 
   if (!statementRaw) {
-    if (isOutflow && amount > 0 && matchedMethod && recipientRaw && recipientRaw.length >= 2) {
-      // Never drop a complete real outflow (e.g. 50,000 to المصنع) just because the optional 6th note line was omitted!
-      statementRaw = recipientRaw.includes('مصنع') ? 'دفعة للمصنع' : 'منصرف صادر';
+    if (movementType && amount > 0 && matchedMethod && senderRaw.length >= 2 && recipientRaw.length >= 2) {
+      // Decision A2: Never drop a complete financial movement just because the optional statement line was omitted!
+      statementRaw = isOutflow
+        ? recipientRaw.includes('مصنع')
+          ? 'دفعة للمصنع'
+          : 'منصرف صادر'
+        : 'تحصيل / دفعة';
     } else {
       missing.push('البيان');
       errors.push('البيان / تفاصيل الحركة غير محددة');

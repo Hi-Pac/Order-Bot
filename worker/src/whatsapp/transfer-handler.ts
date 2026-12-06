@@ -2,7 +2,9 @@ import { isGeminiConfigured } from '../config/env';
 import { logger } from '../lib/logger';
 import { sendRecordEditTelegramAlert } from '../lib/notifier';
 import { backgroundQueue } from '../lib/queue';
+import { parseTransferWithAiFallback } from '../parsers/ai-fallback';
 import {
+  isChatterMessage,
   isSummaryTransferMessage,
   parseFactoryOutflow,
   parseLegacyTransfer,
@@ -134,6 +136,7 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
   if (ctx.settings.enable_transfers_processing === false) return;
   if (isTransfersBotNotice(ctx.body)) return;
   if (isSummaryTransferMessage(ctx.body)) return;
+  if (isChatterMessage(ctx.body)) return;
 
   // Quick Edit / Cancel Reply Commands (STRICT: MUST Reply/Quote original transfer or Bot confirmation!)
   const quickCmd = parseQuickTransferCommand(ctx.body);
@@ -163,6 +166,7 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
           groupId: ctx.groupId,
           groupName: ctx.groupName || 'تحويلات وسط الدلتا',
           senderName: ctx.contactName || ctx.sender,
+          originalMsgId: ctx.msgId || '',
           rawMessage: ctx.body,
           detectedReason: 'أمر تعديل/إلغاء تحويل بدون عمل Reply على رسالة التحويل أو رد البوت',
           proposedReply: guidance,
@@ -321,6 +325,32 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
   }
 
   const parsed = parseUnifiedTransfer(ctx.body);
+  // Layer 2 AI Fallback for free-form/shuffled transfers that still fail deterministic parsing
+  if (!parsed.isValid && !ctx.isHistory && ctx.settings.enable_ai_order_fallback !== false) {
+    const aiRes = await parseTransferWithAiFallback(ctx.body);
+    if (aiRes && aiRes.amount > 0) {
+      parsed.isValid = true;
+      parsed.movementType = aiRes.movementType;
+      parsed.isOutflow = aiRes.isOutflow;
+      parsed.customerName = aiRes.customerName;
+      parsed.sender = aiRes.customerName;
+      parsed.amount = aiRes.amount;
+      parsed.method = aiRes.method;
+      parsed.methodKey = aiRes.methodKey;
+      parsed.recipient = aiRes.recipient;
+      parsed.beneficiary = aiRes.isOutflow ? aiRes.recipient : aiRes.recipient;
+      parsed.channel = aiRes.channel;
+      parsed.accountType = aiRes.accountType;
+      parsed.statement = aiRes.statement;
+      parsed.purpose = aiRes.statement;
+      parsed.needsReview = aiRes.needsReview;
+      parsed.errors = [];
+      logger.info(
+        { customer: aiRes.customerName, amount: aiRes.amount, confidence: aiRes.confidence },
+        'Gemini AI parsed unstructured transfer message'
+      );
+    }
+  }
   if (!parsed.isValid && ctx.isHistory && parsed.amount > 0 && (parsed.customerName || parsed.isOutflow)) {
     parsed.isValid = true;
     parsed.purpose = parsed.purpose || 'مزامنة صامتة';
@@ -390,6 +420,38 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
         );
       }
       return;
+    }
+
+    // Incoming Transfer -> Near-Duplicate Receipt Guard (Decision A3!)
+    // If same customer already has a transfer within 10 minutes AND this new message has NO receipt image,
+    // ask employee whether it's an edit or a 2nd payment missing its receipt (via Telegram HITL Gate)!
+    if (!ctx.isHistory && !ctx.hasMedia && parsed.customerName) {
+      const recentSameCust = await db.findRecentTransferByCustomer(parsed.customerName, ctx.messageTsIso, 10);
+      if (recentSameCust && recentSameCust.whatsapp_msg_id !== ctx.msgId) {
+        const clarifyText =
+          `⚠️ *توضيح مطلوب: تحويل ثانٍ لنفس العميل خلال 10 دقائق بدون إيصال جديد*\n` +
+          `━━━━━━━━━━━━━━━━━\n` +
+          `👤 *العميل:* ${parsed.customerName}\n` +
+          `📌 *التحويل السابق:* \`${recentSameCust.id}\` (${Number(recentSameCust.amount).toLocaleString('ar-EG')} ج.م)\n` +
+          `💰 *المبلغ الجديد المرسل:* ${Number(parsed.amount).toLocaleString('ar-EG')} ج.م\n\n` +
+          `• إذا كان هذا *تعديلاً* للتحويل السابق: يرجى عمل *رد (Reply)* على التحويل السابق وكتابة \`تعديل ${parsed.amount}\`.\n` +
+          `• وإذا كان *دفعة ثانية منفصلة*: يرجى إرفاق *صورة إشعار التحويل الثاني* مع البيانات.`;
+
+        await requestEmployeeWarningApproval({
+          kind: 'near_duplicate_transfer',
+          groupId: ctx.groupId,
+          groupName: ctx.groupName || 'تحويلات وسط الدلتا',
+          senderName: ctx.contactName || ctx.sender,
+          originalMsgId: ctx.msgId || '',
+          rawMessage: ctx.body,
+          detectedReason: `تم إرسال تحويل جديد للعميل "${parsed.customerName}" (${parsed.amount} ج.م) خلال 10 دقائق من التحويل السابق ${recentSameCust.id} (${recentSameCust.amount} ج.م) بدون صورة إيصال ثانٍ`,
+          proposedReply: clarifyText,
+          sendDirectly: async () => {
+            if (ctx.enableTransfersReplies) await ctx.reply(clarifyText);
+          },
+        });
+        return;
+      }
     }
 
     // Incoming Transfer
@@ -508,6 +570,7 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
       groupId: ctx.groupId,
       groupName: ctx.groupName || 'تحويلات وسط الدلتا',
       senderName: ctx.contactName || ctx.sender,
+      originalMsgId: ctx.msgId || '',
       rawMessage: ctx.body,
       detectedReason: parsed.errors.join(' | '),
       proposedReply: warningReply,
