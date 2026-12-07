@@ -1,4 +1,4 @@
-import { cleanText, normalizeArabicDigits } from './normalize';
+import { cleanText, normalizeAlef, normalizeArabicDigits } from './normalize';
 
 export interface AllowedMethodConfig {
   key: string;
@@ -54,7 +54,15 @@ function looksLikeStatementLine(s: string): boolean {
 }
 
 function looksLikeKnownAccountLine(s: string): boolean {
-  return /(?:المكتب|مكتب|المصنع|مصنع|أبو\s*العز|ابو\s*العز|محمد\s*عادل|محفظ[ةه]|خزين[ةه]|01099009123|01007700721|01019800238|01015013929|01010632760)/i.test(s);
+  const norm = normalizeAlef(s || '').trim();
+  if (/(?:المكتب|مكتب|المصنع|مصنع|محمد\s*ابو\s*العز|محمد\s*عادل|محفظ[ةه]|خزين[ةه]|01099009123|01007700721|01019800238|01015013929|01010632760)/i.test(norm)) {
+    return true;
+  }
+  // Standalone "أبو العز" / "أ/ أبو العز" ONLY (NEVER match customer names like "حسام ابو العز"!)
+  if (/^(?:ا|أ|م|الاستاذ|استاذ)?\s*[/.\-\s]*ابو\s*العز$/i.test(norm)) {
+    return true;
+  }
+  return false;
 }
 
 export interface UnifiedTransferResult {
@@ -359,6 +367,13 @@ export function parseUnifiedTransfer(text: string): UnifiedTransferResult {
     if (!senderRaw && unassigned.length > 0) senderRaw = unassigned.shift()!.clean;
     if (!recipientRaw && unassigned.length > 0) recipientRaw = unassigned.shift()!.clean;
     if (!statementRaw && unassigned.length > 0) statementRaw = unassigned.map((u) => u.clean).join(' - ');
+
+    // Safety guard: On incoming (وارد) transfers, "المكتب" is NEVER the customer/sender when another name was mis-placed in recipientRaw!
+    if (!isOutHint && /^(?:ال)?مكتب$/i.test(senderRaw.trim()) && recipientRaw && !/^(?:ال)?مكتب$/i.test(recipientRaw.trim())) {
+      const tmp = senderRaw;
+      senderRaw = recipientRaw;
+      recipientRaw = tmp;
+    }
   }
 
   const errors: string[] = [];
@@ -413,6 +428,14 @@ export function parseUnifiedTransfer(text: string): UnifiedTransferResult {
   if (!recipientRaw || recipientRaw.length < 2) {
     if (!isOutflow && matchedMethod && (methodKey === 'فودافون1' || methodKey === 'فودافون2' || methodKey === 'بنكي')) {
       recipientRaw = matchedMethod.recipientLabel;
+    } else if (
+      isOutflow &&
+      matchedMethod &&
+      amount > 0 &&
+      /(?:دفعه|دفعة|حساب|مصنع)/i.test(statementRaw || '')
+    ) {
+      // Outflows like "صادر / محمد عادل / انستاباي / 70000 / دفعة حساب" are always factory payments!
+      recipientRaw = 'المصنع';
     } else {
       missing.push('المرسل إليه');
       errors.push('المرسل إليه غير محدد (المستلم)');
@@ -489,8 +512,13 @@ export function parseUnifiedTransfer(text: string): UnifiedTransferResult {
     }
   }
 
-  const isWalletAsRec = isOutflow && /(?:فو?ا?د[ا]?فون|محفظ[ةه]|مكتب|خزين[ةه])/i.test(recipientRaw);
-  const finalBeneficiary = isWalletAsRec ? senderRaw || recipientRaw : recipientRaw || 'المصنع';
+  const isWalletAsRec = isOutflow && /^(?:ال)?(?:فو?ا?د[ا]?فون(?:\s*[12])?|محفظ[ةه]|مكتب|خزين[ةه])$/i.test(recipientRaw.trim());
+  const isWalletAsSender = isOutflow && /^(?:ال)?(?:فو?ا?د[ا]?فون(?:\s*[12])?|محفظ[ةه]|مكتب|خزين[ةه])$/i.test(senderRaw.trim());
+  const finalBeneficiary = isWalletAsRec
+    ? !isWalletAsSender && senderRaw
+      ? senderRaw
+      : 'المصنع'
+    : recipientRaw || 'المصنع';
   if (isWalletAsRec) {
     if (recLower.includes('1')) resolvedChannel = 'محفظة كاش المكتب (فودافون 1)';
     else if (recLower.includes('2')) resolvedChannel = 'محفظة كاش المكتب (فودافون 2)';

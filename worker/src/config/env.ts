@@ -22,8 +22,8 @@ const EnvSchema = z.object({
 
   // Gemini AI
   GEMINI_API_KEY: z.string().default(''),
-  GEMINI_VISION_MODEL: z.string().default('gemini-2.5-flash-lite'),
-  GEMINI_TEXT_MODEL: z.string().default('gemini-2.5-flash-lite'),
+  GEMINI_VISION_MODEL: z.string().default('gemini-3.5-flash-lite'),
+  GEMINI_TEXT_MODEL: z.string().default('gemini-3.5-flash-lite'),
 
   // Optional Telegram Alerts
   TELEGRAM_BOT_TOKEN: z.string().default(''),

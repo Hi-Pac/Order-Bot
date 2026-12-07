@@ -13,7 +13,7 @@ import {
 } from '../parsers/transfer-parser';
 import { db } from '../repositories/db';
 import { requestEmployeeWarningApproval } from '../services/hitl-approval';
-import { runVisionAuditPipeline } from '../services/vision-audit';
+import { analyzeReceiptImage, runVisionAuditPipeline } from '../services/vision-audit';
 import { BotSettings } from '../types/models';
 import { ReplyFn } from './order-handler';
 
@@ -325,6 +325,39 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
   }
 
   const parsed = parseUnifiedTransfer(ctx.body);
+  // Layer 1.5 Vision Amount Recovery: If employee attached a receipt image and ONLY forgot to type the amount!
+  if (
+    !parsed.isValid &&
+    !ctx.isHistory &&
+    ctx.hasMedia &&
+    ctx.mediaPayload &&
+    parsed.missing.length === 1 &&
+    parsed.missing[0] === 'المبلغ'
+  ) {
+    try {
+      const imgBuf = await ctx.mediaPayload.downloadBuffer();
+      const vision = imgBuf
+        ? await analyzeReceiptImage(imgBuf, ctx.mediaPayload.mimeType, ctx.body)
+        : null;
+      if (vision && vision.isReceipt && vision.amount > 0 && vision.confidence >= 0.7) {
+        parsed.amount = vision.amount;
+        parsed.isValid = true;
+        parsed.errors = [];
+        parsed.missing = [];
+        parsed.needsReview = true;
+        parsed.notes = [
+          ...(parsed.notes || []),
+          `تم استخراج المبلغ (${vision.amount} ج.م) من صورة الإيصال تلقائياً`,
+        ];
+        logger.info(
+          { customer: parsed.customerName, amount: vision.amount, confidence: vision.confidence },
+          'Recovered missing transfer amount automatically from receipt image via Gemini Vision'
+        );
+      }
+    } catch (err) {
+      logger.warn({ err }, 'Vision amount recovery failed safely');
+    }
+  }
   // Layer 2 AI Fallback for free-form/shuffled transfers that still fail deterministic parsing
   if (!parsed.isValid && !ctx.isHistory && ctx.settings.enable_ai_order_fallback !== false) {
     const aiRes = await parseTransferWithAiFallback(ctx.body);
@@ -361,10 +394,15 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
   if (parsed.isValid) {
     if (parsed.isOutflow) {
       if (!parsed.amount || parsed.amount <= 0) return;
-      const isDup = await db.hasRecentDuplicateOutflow(parsed.amount, parsed.beneficiary, ctx.messageTsIso);
-      if (isDup) {
-        logger.info({ amount: parsed.amount, beneficiary: parsed.beneficiary }, 'Ignored duplicate strict outflow');
-        return;
+      // IMPORTANT: Only apply same-day amount+beneficiary dedup for history imports / messages without msgId!
+      // Live Vodafone Cash outflows to Factory are routinely split into 20,000 + 20,000 + 10,000 minutes apart
+      // with distinct WhatsApp message IDs (exact msgId dedup already ran above at line 322!).
+      if (ctx.isHistory || !ctx.msgId) {
+        const isDup = await db.hasRecentDuplicateOutflow(parsed.amount, parsed.beneficiary, ctx.messageTsIso);
+        if (isDup) {
+          logger.info({ amount: parsed.amount, beneficiary: parsed.beneficiary }, 'Ignored duplicate strict outflow');
+          return;
+        }
       }
 
       const { finalChannel, finalType } = resolveOutflowChannelAndType(parsed, ctx.contactName, ctx.sender, ctx.body);

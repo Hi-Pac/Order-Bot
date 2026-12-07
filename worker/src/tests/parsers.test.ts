@@ -216,4 +216,26 @@ test('Order-agnostic smart transfer parser handles shuffled lines, missing state
   assert.equal(isChatterMessage('حاضر يا أستاذ'), true);
   assert.equal(isChatterMessage('وارد\n5000'), false);
   assert.equal(isChatterMessage('فودافون 1 3500'), false);
+
+  // Customer "حسام ابو العز" must NOT be confused with rep "أ/ محمد أبو العز", nor put "المكتب" in customerName!
+  const hossamRes = parseUnifiedTransfer(
+    `وارد\nحسام ابو العز\nفودافون 2\n22000 ج\nالمكتب\nتحصيل طلبيه استلمت اليوم`
+  );
+  assert.equal(hossamRes.isValid, true);
+  assert.equal(hossamRes.customerName, 'حسام ابو العز');
+  assert.equal(hossamRes.recipient, 'فودافون 2');
+  assert.equal(hossamRes.accountType, 'محفظة_المكتب_2');
+
+  // Outflow with "محفظه" or omitted factory must put "المصنع" as beneficiary
+  const outNoFactory = parseUnifiedTransfer(`صادر\nمحمد عادل\nانستاباي\n70000\nدفعة حساب`);
+  assert.equal(outNoFactory.isValid, true);
+  assert.equal(outNoFactory.isOutflow, true);
+  assert.equal(outNoFactory.beneficiary, 'المصنع');
+
+  // Military/honorific title "اللواء/ السيد العشري" must be parsed cleanly (NOT "خلطه عاديه"!)
+  const p1General = parseOrder(
+    `عدد 25 ش كود G-28\nوزن الشكارة 20ك\nخلطه عاديه\nالعنوان/ الجيزه\nمدرسة التحرير الابتدائيه\nاللواء/ السيد العشري`,
+    `التحصيل 27550ج\n01006045110`
+  );
+  assert.equal(p1General.customerName, 'اللواء/ السيد العشري');
 });

@@ -196,7 +196,12 @@ function findCatalogByPredicate(
   return catalog.find(pred) || null;
 }
 
-function inferUnitType(item: OrderItem): string {
+function parseWeightKg(weightStr: string): number | null {
+  const m = normalizeArabicDigits(weightStr || '').match(/(\d+(?:\.\d+)?)\s*ك/);
+  return m ? parseFloat(m[1]) : null;
+}
+
+function inferUnitType(item: OrderItem, fallbackWeight = ''): string {
   if (item.unitType) return item.unitType;
   const desc = normalizeAlef(normalizeArabicDigits(item.description || item.raw || '')).toLowerCase();
   if (/^(?:ش(?:\s|$)|شي?كار)/.test(desc) || desc.includes('شكار') || desc.includes('شيكار')) return 'bag';
@@ -206,7 +211,41 @@ function inferUnitType(item: OrderItem): string {
   if (desc.includes('كرتون')) return 'carton';
   if (desc.includes('بروه') || desc.includes('بروة')) return 'piece';
   if (desc.includes('كيلو') || desc.includes('كجم')) return 'kg';
+  // Domain weight rule: 2–4 kg = gallon (ج), 9–25 kg = bucket (ب) when non-bag
+  const kg = parseWeightKg(item.weight || fallbackWeight);
+  if (kg !== null && kg >= 2 && kg <= 4) return 'gallon';
+  if (kg !== null && kg >= 9 && kg <= 25 && !desc.includes('كود')) return 'bucket';
   return 'bag';
+}
+
+function isNonCementGraffito(p: CatalogProduct): boolean {
+  return !p.normName.includes('اسمنت') && !/\bh0*\d/i.test(p.normName);
+}
+
+function isGallonCatalogProduct(p: CatalogProduct): boolean {
+  if (p.unit.includes('جالون') || p.normName.includes('جالون')) return true;
+  if (p.unit.includes('بستل') || p.normName.includes('بستل') || p.normName.includes('شيكار')) return false;
+  const kg = parseWeightKg(p.weight);
+  return kg !== null && kg >= 2 && kg <= 4;
+}
+
+function isBucketCatalogProduct(p: CatalogProduct): boolean {
+  if (p.unit.includes('بستل') || p.normName.includes('بستل') || p.normName.includes('جامبو')) return true;
+  if (p.unit.includes('جالون') || p.normName.includes('جالون') || p.unit.includes('شيكار') || p.normName.includes('شيكار')) return false;
+  const kg = parseWeightKg(p.weight);
+  return kg !== null && kg >= 9 && kg <= 25;
+}
+
+function isBagCatalogProduct(p: CatalogProduct): boolean {
+  return p.unit.includes('شيكار') || p.unit.includes('شكار') || p.normName.includes('شيكار') || p.normName.includes('شكار');
+}
+
+function matchesExpectedUnit(p: CatalogProduct, unit: string): boolean {
+  if (unit === 'gallon') return isGallonCatalogProduct(p);
+  if (unit === 'bucket' || unit === 'jumbo') return isBucketCatalogProduct(p);
+  if (unit === 'bag') return isBagCatalogProduct(p);
+  if (unit === 'carton') return p.normName.includes('كرتون');
+  return true;
 }
 
 export function resolveItemToErpProduct(
@@ -218,8 +257,15 @@ export function resolveItemToErpProduct(
 ): CatalogProduct | null {
   const normRaw = normalizeAlef(normalizeArabicDigits(`${item.description || ''} ${item.raw || ''}`)).toLowerCase();
   const normPart1 = normalizeAlef(normalizeArabicDigits(fullPart1 || '')).toLowerCase();
-  const unit = inferUnitType(item);
   const itemWeight = normalizeAlef(normalizeArabicDigits(item.weight || orderWeight || '')).toLowerCase();
+  const unit = inferUnitType(item, itemWeight);
+  const weightKg = parseWeightKg(itemWeight);
+  const effectiveUnit =
+    unit === 'gallon' || (unit !== 'bag' && weightKg !== null && weightKg >= 2 && weightKg <= 4)
+      ? 'gallon'
+      : unit === 'bucket' || unit === 'jumbo'
+        ? unit
+        : unit;
 
   // 0. Owner-taught product alias rules take top priority
   for (const r of learnedRules) {
@@ -251,33 +297,40 @@ export function resolveItemToErpProduct(
     if (exactH) return exactH;
   }
 
-  // 2. White Graffito 1026
-  if (normRaw.includes('1026') || (normRaw.includes('جرافيتو') && normRaw.includes('ابيض'))) {
-    const whiteG = findCatalogByPredicate(
-      catalog,
-      (p) => p.normName.includes('1026') || (p.normName.includes('جرافيتو') && p.normName.includes('ابيض'))
-    );
+  // 2. White Graffito: 1026 (380) vs 3535 ناصع (420) — NEVER mix them!
+  if (normRaw.includes('1026')) {
+    const g1026 = findCatalogByPredicate(catalog, (p) => p.normName.includes('1026') && isNonCementGraffito(p));
+    if (g1026) return g1026;
+  }
+  if (normRaw.includes('3535') || (normRaw.includes('جرافيتو') && normRaw.includes('ناصع'))) {
+    const g3535 = findCatalogByPredicate(catalog, (p) => p.normName.includes('3535') && isNonCementGraffito(p));
+    if (g3535) return g3535;
+  }
+  if (normRaw.includes('جرافيتو') && normRaw.includes('ابيض')) {
+    const whiteG =
+      findCatalogByPredicate(catalog, (p) => p.normName.includes('1026') && isNonCementGraffito(p)) ||
+      findCatalogByPredicate(catalog, (p) => p.normName.includes('جرافيتو') && p.normName.includes('ابيض') && isNonCementGraffito(p));
     if (whiteG) return whiteG;
   }
 
   // 3. Polish / Varnish (بولش / ورنيش)
   if (normRaw.includes('بولش') || normRaw.includes('ورنيش')) {
-    if (unit === 'gallon' || itemWeight.includes('3')) {
-      return findCatalogByPredicate(catalog, (p) => p.normName.includes('جالون') && p.normName.includes('بولش'));
+    if (effectiveUnit === 'gallon') {
+      return findCatalogByPredicate(catalog, (p) => isGallonCatalogProduct(p) && p.normName.includes('بولش'));
     }
     if (normRaw.includes('اقتصاد') || normRaw.includes('مائي') || normRaw.includes('مائى')) {
-      return findCatalogByPredicate(catalog, (p) => p.normName.includes('بستله') && p.normName.includes('بولش') && p.normName.includes('اقتصاد'));
+      return findCatalogByPredicate(catalog, (p) => isBucketCatalogProduct(p) && p.normName.includes('بولش') && p.normName.includes('اقتصاد'));
     }
     return (
-      findCatalogByPredicate(catalog, (p) => p.normName.includes('بستله') && p.normName.includes('بولش') && (p.normName.includes('عالي') || p.normName.includes('خارجي'))) ||
-      findCatalogByPredicate(catalog, (p) => p.normName.includes('بستله') && p.normName.includes('بولش'))
+      findCatalogByPredicate(catalog, (p) => isBucketCatalogProduct(p) && p.normName.includes('بولش') && (p.normName.includes('عالي') || p.normName.includes('خارجي'))) ||
+      findCatalogByPredicate(catalog, (p) => isBucketCatalogProduct(p) && p.normName.includes('بولش'))
     );
   }
 
   // 4. Bybond (بايبوند / بابيوند / بايوبوند)
   if (normRaw.includes('بايبوند') || normRaw.includes('بابيوند') || normRaw.includes('بايوبوند')) {
     const isRegular70 = normRaw.includes('عادي') || normRaw.includes('70');
-    if (unit === 'carton') {
+    if (effectiveUnit === 'carton') {
       if (isRegular70) {
         return findCatalogByPredicate(catalog, (p) => p.normName.includes('كرتونه') && p.normName.includes('بايبوند') && (p.normName.includes('70') || p.normName.includes('عادي')));
       }
@@ -286,44 +339,49 @@ export function resolveItemToErpProduct(
         findCatalogByPredicate(catalog, (p) => p.normName.includes('كرتونه') && p.normName.includes('بايبوند'))
       );
     }
-    if (unit === 'gallon' || itemWeight.includes('3')) {
+    if (effectiveUnit === 'gallon') {
       return (
         findCatalogByPredicate(
           catalog,
-          (p) => p.normName.includes('جالون') && (p.normName.includes('بايبوند') || p.normName.includes('بايوبوند')) && p.weight.includes('3')
+          (p) => isGallonCatalogProduct(p) && (p.normName.includes('بايبوند') || p.normName.includes('بايوبوند')) && p.weight.includes('3')
         ) ||
         findCatalogByPredicate(
           catalog,
-          (p) => p.normName.includes('جالون') && (p.normName.includes('بايبوند') || p.normName.includes('بايوبوند')) && p.agentPrice >= 150
+          (p) => isGallonCatalogProduct(p) && (p.normName.includes('بايبوند') || p.normName.includes('بايوبوند')) && p.agentPrice >= 150
         ) ||
-        findCatalogByPredicate(catalog, (p) => p.normName.includes('جالون') && (p.normName.includes('بايبوند') || p.normName.includes('بايوبوند')))
+        findCatalogByPredicate(catalog, (p) => isGallonCatalogProduct(p) && (p.normName.includes('بايبوند') || p.normName.includes('بايوبوند')))
       );
     }
-    if (unit === 'bucket' || itemWeight.includes('10') || itemWeight.includes('11')) {
+    if (effectiveUnit === 'bucket') {
       if (isRegular70) {
-        return findCatalogByPredicate(catalog, (p) => p.normName.includes('بستله') && p.normName.includes('بايبوند') && (p.normName.includes('عادي') || p.normName.includes('70')));
+        return findCatalogByPredicate(catalog, (p) => isBucketCatalogProduct(p) && p.normName.includes('بايبوند') && (p.normName.includes('عادي') || p.normName.includes('70')));
       }
-      return findCatalogByPredicate(catalog, (p) => p.normName.includes('بستله') && p.normName.includes('بايبوند') && p.normName.includes('65'));
+      return findCatalogByPredicate(catalog, (p) => isBucketCatalogProduct(p) && p.normName.includes('بايبوند') && p.normName.includes('65'));
     }
   }
 
-  // 5. Sealer (سيلر)
+  // 5. Sealer (سيلر) — strictly respect unit (بستلة vs جالون)
   if (normRaw.includes('سيلر')) {
-    if (normRaw.includes('ابيض')) {
-      return findCatalogByPredicate(catalog, (p) => p.normName.includes('سيلر') && p.normName.includes('ابيض'));
-    }
-    if (normRaw.includes('غامق')) {
-      return findCatalogByPredicate(catalog, (p) => p.normName.includes('سيلر') && p.normName.includes('غامق'));
-    }
+    const sealerByUnit = (extraPred: (p: CatalogProduct) => boolean) =>
+      findCatalogByPredicate(catalog, (p) => p.normName.includes('سيلر') && matchesExpectedUnit(p, effectiveUnit) && extraPred(p)) ||
+      findCatalogByPredicate(catalog, (p) => p.normName.includes('سيلر') && extraPred(p));
+    if (normRaw.includes('ابيض')) return sealerByUnit((p) => p.normName.includes('ابيض'));
+    if (normRaw.includes('غامق')) return sealerByUnit((p) => p.normName.includes('غامق'));
     if (normRaw.includes('ملون') || normRaw.includes('كود') || /g\s*-?\s*\d+/i.test(normRaw)) {
-      return findCatalogByPredicate(catalog, (p) => p.normName.includes('سيلر') && p.normName.includes('ملون'));
+      return sealerByUnit((p) => p.normName.includes('ملون'));
     }
-    return findCatalogByPredicate(catalog, (p) => p.normName.includes('سيلر') && p.normName.includes('ابيض'));
+    return sealerByUnit((p) => p.normName.includes('ابيض'));
   }
 
-  // 6. Roof insulator / Ceramic adhesive / Broa
+  // 6. Roof insulator (عازل أسطح: بستلة 10ك = 990 vs جالون 3ك = 297!), Ceramic adhesive, Broa
   if (normRaw.includes('عازل')) {
-    return findCatalogByPredicate(catalog, (p) => p.normName.includes('عازل'));
+    if (effectiveUnit === 'gallon') {
+      return findCatalogByPredicate(catalog, (p) => p.normName.includes('عازل') && isGallonCatalogProduct(p));
+    }
+    return (
+      findCatalogByPredicate(catalog, (p) => p.normName.includes('عازل') && isBucketCatalogProduct(p)) ||
+      findCatalogByPredicate(catalog, (p) => p.normName.includes('عازل') && !isGallonCatalogProduct(p))
+    );
   }
   if (normRaw.includes('لاصق') || normRaw.includes('سيراميك')) {
     return findCatalogByPredicate(catalog, (p) => p.normName.includes('لاصق') && p.normName.includes('سيراميك'));
@@ -410,28 +468,28 @@ export function resolveItemToErpProduct(
         findCatalogByPredicate(
           catalog,
           (p) =>
-            (p.normName.includes('شيكاره') || p.normName.includes('شكاره')) &&
+            isBagCatalogProduct(p) &&
             p.normName.includes('جرافيتو') &&
-            !p.normName.includes('اسمنت') &&
-            !/\bh0*\d/i.test(p.normName) &&
+            isNonCementGraffito(p) &&
             (p.normName.includes('20ك') || p.normName.includes('الحرمين'))
         ) ||
         findCatalogByPredicate(
           catalog,
-          (p) => p.normName.includes('جرافيتو') && !p.normName.includes('اسمنت') && p.weight.includes('20')
+          (p) => p.normName.includes('جرافيتو') && isNonCementGraffito(p) && p.weight.includes('20')
         )
       );
     }
     return findCatalogByPredicate(
       catalog,
       (p) =>
-        (p.normName.includes('شيكاره') || p.normName.includes('شكاره')) &&
+        isBagCatalogProduct(p) &&
         p.normName.includes('جرافيتو') &&
-        p.normName.includes('16')
+        isNonCementGraffito(p) &&
+        (p.normName.includes('16ك') || p.weight.includes('16'))
     );
   }
 
-  // 10. Generic Arabic token scorer fallback against full catalog
+  // 10. Generic Arabic token scorer fallback against full catalog (NEVER cross-match bucket vs gallon or H00xx cement!)
   const stopWords = new Set(['عدد', 'كود', 'ش', 'ب', 'ج', 'من', 'على', 'وزن', 'ك', 'كجم', 'مللي']);
   const tokens = normRaw
     .replace(/[^\u0621-\u064Aa-z0-9\s]/g, ' ')
@@ -440,16 +498,16 @@ export function resolveItemToErpProduct(
   if (tokens.length >= 2) {
     let best: { p: CatalogProduct; score: number } | null = null;
     for (const p of catalog) {
+      if (!isNonCementGraffito(p) && !normRaw.includes('اسمنت')) continue;
+      if ((effectiveUnit === 'bucket' || effectiveUnit === 'jumbo') && isGallonCatalogProduct(p)) continue;
+      if (effectiveUnit === 'gallon' && isBucketCatalogProduct(p)) continue;
+      if (effectiveUnit === 'bag' && (isGallonCatalogProduct(p) || isBucketCatalogProduct(p))) continue;
       let score = 0;
       for (const tok of tokens) {
         if (p.normName.includes(tok)) score += 2;
       }
-      if (
-        (unit === 'bag' && p.normName.includes('شيكاره')) ||
-        (unit === 'bucket' && p.normName.includes('بستله')) ||
-        (unit === 'gallon' && p.normName.includes('جالون'))
-      ) {
-        score += 1;
+      if (matchesExpectedUnit(p, effectiveUnit)) {
+        score += 2;
       }
       if (score >= 4 && (!best || score > best.score)) {
         best = { p, score };

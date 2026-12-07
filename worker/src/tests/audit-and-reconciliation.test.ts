@@ -472,10 +472,15 @@ test('Order Pricing Audit verifies ERP catalog + customer discount + deposit ded
       { id: 'c_u', name: 'ام هاني', discount_rate: 0, current_balance: 0 },
     ],
     products: [
+      { id: 'p0', name: 'H0016  شيكاره جرافيتو اسمنتى', unit: 'كجم', weight: '40 كجم', agent_price: 292 },
       { id: 'p1', name: 'شيكارة جرافيتو 16ك', unit: 'شيكارة', weight: '16 كجم', agent_price: 248 },
       { id: 'p2', name: 'بستلة جرافيتو 16ك', unit: 'بستلة', weight: '16 كجم', agent_price: 300 },
       { id: 'p3', name: 'شيكارة جرافيتو الحرمين 20ك', unit: 'شيكارة', weight: '20 كجم', agent_price: 310 },
       { id: 'p4', name: 'شيكاره بايستون', unit: 'شيكارة', weight: '16 كجم', agent_price: 330 },
+      { id: 'p5', name: 'جالون عازل اسطح', unit: 'جالون', weight: '3 كجم', agent_price: 297 },
+      { id: 'p6', name: 'عازل اسطح', unit: 'بستلة', weight: '10 كجم', agent_price: 990 },
+      { id: 'p7', name: 'جرافيتو ابيض ناصع 16ك ( 3535 )', unit: 'شيكارة', weight: '16 كجم', agent_price: 420 },
+      { id: 'p8', name: 'شيكارة جرافيتو ابيض ( 1026 )', unit: 'شيكارة', weight: '16 كجم', agent_price: 380 },
     ],
     in_progress_invoices: [],
     recent_invoices: [],
@@ -561,4 +566,66 @@ test('Order Pricing Audit verifies ERP catalog + customer discount + deposit ded
   });
   assert.equal(withRule.status, 'ok_learned_rule');
   assert.equal(withRule.shouldAlertOwner, false);
+
+  // 5. Regression: "6 ش كود G 24" must match شيكارة جرافيتو 16ك (248) NOT H0016 (292)!
+  const g24Res = auditOrderPricing({
+    order: baseOrder({
+      id: 'ORD-G24',
+      customer_name: 'ا/رضا الاشقر',
+      raw_part1: 'عدد 6 ش كود G 24\nوزن الشكارة 16ك\nا/رضا الاشقر',
+      collection_amount: 1385, // 6 * 248 * 0.93 = 1383.84 -> 1385
+    }),
+    erpCache: {
+      ...erpCache,
+      customers: [...erpCache.customers, { id: 'c_ashqar', name: 'رضا الاشقر', discount_rate: 7, current_balance: 0 }],
+    },
+    transfers: [],
+  });
+  assert.equal(g24Res.lines[0].matchedProductName, 'شيكارة جرافيتو 16ك');
+  assert.equal(g24Res.status, 'ok');
+  assert.equal(g24Res.shouldAlertOwner, false);
+
+  // 6. Regression: "9 ب عازل أسطح ابيض" (10ك) must match بستلة عازل اسطح (990) NOT جالون (297)!
+  const roofRes = auditOrderPricing({
+    order: baseOrder({
+      id: 'ORD-ROOF',
+      customer_name: 'ا/احمد عبد الجليل',
+      raw_part1: 'عدد 9 ب عازل أسطح ابيض\nوزن البستله 10ك\nا/احمد عبد الجليل',
+      collection_amount: 8910, // 9 * 990 = 8910
+    }),
+    erpCache: {
+      ...erpCache,
+      customers: [...erpCache.customers, { id: 'c_galil', name: 'احمد عبد الجليل', discount_rate: 0, current_balance: 0 }],
+    },
+    transfers: [],
+  });
+  assert.equal(roofRes.lines[0].matchedProductName, 'عازل اسطح');
+  assert.equal(roofRes.status, 'ok');
+  assert.equal(roofRes.shouldAlertOwner, false);
+
+  // 7. Regression: "100 ش كود 1026" must match 1026 (380) NOT 3535 (420)!
+  const g1026Res = auditOrderPricing({
+    order: baseOrder({
+      id: 'ORD-1026',
+      message_ts: '2026-12-07T12:35:00+02:00',
+      customer_name: 'م/ سيد يحيى',
+      raw_part1: 'عدد 100 ش كود 1026\nوزن الشيكاره 16ك\nم/ سيد يحيى',
+      collection_amount: 26860, // 100 * 380 * 0.97 = 36860 - 10000 deposit = 26860!
+    }),
+    erpCache: {
+      ...erpCache,
+      customers: [...erpCache.customers, { id: 'c_sayed', name: 'سيد يحيي', discount_rate: 3, current_balance: 0 }],
+    },
+    transfers: [
+      baseTransfer({
+        id: 'IN-WLT-0712-003',
+        message_ts: '2026-12-07T10:00:00+02:00',
+        customer_name: 'م سيد يحيى',
+        amount: 10000,
+      }),
+    ],
+  });
+  assert.equal(g1026Res.lines[0].matchedProductName, 'شيكارة جرافيتو ابيض ( 1026 )');
+  assert.equal(g1026Res.status, 'ok_after_deposit');
+  assert.equal(g1026Res.shouldAlertOwner, false);
 });
