@@ -1,7 +1,9 @@
+import { loadErpCache } from '../lib/erp-client';
 import { logger } from '../lib/logger';
 import { sendAiReviewOrderTelegramAlert, sendRecordEditTelegramAlert } from '../lib/notifier';
 import { parseOrderWithAiFallback } from '../parsers/ai-fallback';
 import { requestEmployeeWarningApproval } from '../services/hitl-approval';
+import { auditOrderPricing, getLearnedPricingRules } from '../services/order-pricing';
 import {
   isOrderPart1,
   isOrderPart2,
@@ -48,6 +50,89 @@ function formatOrderConfirmationCard(order: BotOrder): string {
     `👤 *العميل:* ${order.customer_name || 'عميل'} ${phoneStr}\n` +
     `💰 *المطلوب تحصيله:* ${amountStr}${reviewTag}`
   );
+}
+
+/**
+ * Silent Shadow Pricing & Discount Audit (Owner-First on Telegram — NEVER auto-sent to employees!).
+ * Checks completed orders against ERP catalog prices, customer/distributor discount rates,
+ * nearby deposit transfers, old balance, and owner-taught rules.
+ */
+async function runShadowPricingAuditForOrder(order: BotOrder, ctx: OrderMessageContext): Promise<void> {
+  if (ctx.isHistory || !order.is_complete || order.status === 'ملغي') return;
+  if (!order.collection_amount || Number(order.collection_amount) <= 0) return;
+
+  try {
+    const [erpCache, allTransfers, aliasesMap, learnedRules] = await Promise.all([
+      loadErpCache(),
+      db.getTransfers(),
+      db.getAuditAliases(),
+      getLearnedPricingRules(),
+    ]);
+    if (!erpCache.products?.length) return;
+
+    const cutoffIso = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    const recentTransfers = allTransfers.filter((t) => String(t.message_ts || '') >= cutoffIso);
+
+    const res = auditOrderPricing({
+      order,
+      erpCache,
+      transfers: recentTransfers,
+      distributorGroups: ctx.settings.distributor_groups || [],
+      customerAliases: Object.values(aliasesMap || {}),
+      learnedRules,
+    });
+
+    if (!res.shouldAlertOwner) return;
+
+    const breakdownLines = res.lines
+      .slice(0, 6)
+      .map((l) => `• ${l.quantity} × ${l.matchedProductName} (${l.unitPrice} ج) = ${l.lineTotal.toLocaleString('en-US')} ج`)
+      .join('\n');
+
+    const custLabel = res.resolvedDistributor
+      ? `${res.customerRaw} (موزع: ${res.resolvedDistributor})`
+      : res.resolvedErpCustomer || res.customerRaw || 'غير محدد';
+
+    const detailedReason =
+      `العميل: ${custLabel}\n` +
+      `${breakdownLines}\n` +
+      `• إجمالي الكتالوج: ${res.grossTotal.toLocaleString('en-US')} ج.م | الخصم المطبّق: ${res.appliedDiscountPct}%\n` +
+      `• الصافي المتوقع: ${res.expectedCollection.toLocaleString('en-US')} ج.م\n` +
+      `• التحصيل المكتوب: ${res.actualCollection.toLocaleString('en-US')} ج.م\n` +
+      `• الفرق: ${res.diff > 0 ? '+' : ''}${res.diff.toLocaleString('en-US')} ج.م (${res.diffPct > 0 ? '+' : ''}${res.diffPct}%)`;
+
+    const proposedEmployeeMsg =
+      `⚠️ *مراجعة حسبة التحصيل للطلبية*\n` +
+      `━━━━━━━━━━━━━━━━━\n` +
+      `📌 *كود الطلب:* \`${order.id}\`\n` +
+      `👤 *العميل:* ${order.customer_name || 'العميل'}\n` +
+      `💰 *التحصيل المكتوب:* ${Number(order.collection_amount).toLocaleString('ar-EG')} ج.م\n` +
+      `🧮 *الصافي المتوقع حسب الأسعار والخصم (${res.appliedDiscountPct}%):* ${Math.round(res.expectedCollection).toLocaleString('ar-EG')} ج.م\n` +
+      `📌 يرجى مراجعة الحسبة أو توضيح إن كان هناك عربون/حساب قديم/خصم خاص، وفي حال وجود تعديل يرجى عمل *Reply* بـ \`تعديل التحصيل ...\``;
+
+    await requestEmployeeWarningApproval({
+      kind: 'order_pricing_mismatch',
+      groupId: ctx.groupId,
+      groupName: ctx.groupName || 'طلبيات وسط الدلتا',
+      senderName: ctx.contactName || ctx.sender,
+      originalMsgId: order.part2_msg_id || order.part1_msg_id || ctx.msgId || '',
+      rawMessage: `${order.raw_part1 || ''}\n${order.raw_part2 || ''}`.trim().slice(0, 320),
+      detectedReason: detailedReason,
+      proposedReply: proposedEmployeeMsg,
+      metadata: {
+        orderId: order.id,
+        customerName: res.customerRaw,
+        erpCustomer: res.resolvedErpCustomer,
+        expectedCollection: res.expectedCollection,
+        actualCollection: res.actualCollection,
+        diff: res.diff,
+      },
+      forceHoldForOwner: true, // NEVER auto-spam employees on pricing diffs without owner approval!
+      sendDirectly: async () => {},
+    });
+  } catch (err) {
+    logger.warn({ err, orderId: order.id }, 'Shadow pricing audit failed safely');
+  }
 }
 
 export function isOrdersBotNotice(body: string): boolean {
@@ -280,6 +365,7 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
 
     logger.info({ id: saved.id, customer: saved.customer_name }, 'Saved full order');
     if (ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(saved));
+    void runShadowPricingAuditForOrder(saved, ctx);
     return;
   }
 
@@ -319,6 +405,7 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
         is_complete: true,
       });
       if (ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(saved));
+      void runShadowPricingAuditForOrder(saved, ctx);
       return;
     }
 
@@ -381,6 +468,7 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
             await ctx.reply(formatOrderConfirmationCard(updated));
           }
         }
+        if (updated) void runShadowPricingAuditForOrder(updated, ctx);
         return;
       }
     }
@@ -416,6 +504,7 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
         is_complete: true,
       });
       if (ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(saved));
+      void runShadowPricingAuditForOrder(saved, ctx);
       return;
     }
 
@@ -454,6 +543,7 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
           is_complete: true,
         });
         if (ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(saved));
+        void runShadowPricingAuditForOrder(saved, ctx);
         return;
       }
     }
@@ -471,6 +561,7 @@ export async function handleOrderGroupMessage(ctx: OrderMessageContext): Promise
         needs_review: false,
       });
       if (updated && ctx.enableOrdersReplies) await ctx.reply(formatOrderConfirmationCard(updated));
+      if (updated) void runShadowPricingAuditForOrder(updated, ctx);
       return;
     }
     return;

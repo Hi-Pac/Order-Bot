@@ -16,6 +16,11 @@ import {
   saveHitlConfig,
   sendTestApprovalCard,
 } from '../services/hitl-approval';
+import {
+  auditOrderPricing,
+  deleteLearnedPricingRule,
+  getLearnedPricingRules,
+} from '../services/order-pricing';
 import { getMonthlyReconciliation, snapshotMonthlyOpeningFromERP } from '../services/reconciliation';
 import { applyReceiptAuditAmount, runVisionAuditPipeline } from '../services/vision-audit';
 import { whatsappManager } from '../whatsapp/manager';
@@ -181,14 +186,67 @@ apiRouter.post('/hitl/decide', async (req, res) => {
   try {
     const id = String(req.body?.id || '').trim();
     const action = String(req.body?.action || '').trim() as 'apr' | 'rej' | 'ign';
+    const reason = String(req.body?.reason || '').trim();
     if (!id || !['apr', 'rej', 'ign'].includes(action)) {
       res.status(400).json({ success: false, error: 'id و action (apr/rej/ign) مطلوبان' });
       return;
     }
-    const result = await decidePendingApproval(id, action, 'لوحة التحكم', async (groupId, text, quoteMsgId) => {
-      await whatsappManager.sendTestMessage(groupId, text, quoteMsgId);
-    });
+    const result = await decidePendingApproval(
+      id,
+      action,
+      'لوحة التحكم',
+      async (groupId, text, quoteMsgId) => {
+        await whatsappManager.sendTestMessage(groupId, text, quoteMsgId);
+      },
+      reason
+    );
     res.json({ success: result.ok, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ---------------- ORDER PRICING AUDIT & LEARNED RULES ----------------
+apiRouter.get('/pricing/rules', async (_req, res) => {
+  try {
+    res.json({ success: true, rules: await getLearnedPricingRules() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.delete('/pricing/rules/:id', async (req, res) => {
+  try {
+    const deleted = await deleteLearnedPricingRule(req.params.id);
+    res.json({ success: deleted });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.get('/pricing/audit/:orderId', async (req, res) => {
+  try {
+    const order = await db.getOrderById(req.params.orderId);
+    if (!order) {
+      res.status(404).json({ success: false, error: 'الطلبية غير موجودة' });
+      return;
+    }
+    const [erpCache, transfers, settings, aliasesMap, learnedRules] = await Promise.all([
+      loadErpCache(),
+      db.getTransfers(),
+      getSettings(),
+      db.getAuditAliases(),
+      getLearnedPricingRules(),
+    ]);
+    const result = auditOrderPricing({
+      order,
+      erpCache,
+      transfers,
+      distributorGroups: settings.distributor_groups || [],
+      customerAliases: Object.values(aliasesMap || {}),
+      learnedRules,
+    });
+    res.json({ success: true, result });
   } catch (err) {
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
   }

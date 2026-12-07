@@ -144,13 +144,17 @@ async function buildDynamicEmployeeStyleContext(): Promise<string> {
       }
     }
 
-    // Active Learning from Owner's Telegram HITL Feedback ("ليست مشكلة")
+    // Active Learning from Owner's Telegram HITL Feedback ("ليست مشكلة" + سبب المدير)
     const learningLog = await getHitlLearningLog().catch(() => []);
-    const falsePositives = learningLog.filter((l) => l.decision === 'rejected_not_issue').slice(0, 8);
+    const falsePositives = learningLog.filter((l) => l.decision === 'rejected_not_issue').slice(0, 12);
     if (falsePositives.length > 0) {
-      parts.push('\nتوجيهات تعلمها البوت من مراجعة المدير (رسائل طبيعية وليست أخطاء — راعِ هذا الأسلوب):');
+      parts.push('\nتوجيهات وقواعد تعلمها البوت من مراجعة المدير (رسائل/حسابات طبيعية وليست أخطاء — التزم بها):');
       falsePositives.forEach((fp, i) => {
-        parts.push(`${i + 1}) [${fp.groupName}] "${fp.rawMessage.slice(0, 140)}" (كان البوت يظنها: ${fp.detectedReason})`);
+        const reasonPart = fp.ownerReason ? ` | سبب المدير: "${fp.ownerReason.slice(0, 160)}"` : '';
+        const rulePart = fp.learnedRuleSummary ? ` | القاعدة المستخلصة: ${fp.learnedRuleSummary}` : '';
+        parts.push(
+          `${i + 1}) [${fp.groupName}] "${fp.rawMessage.slice(0, 120)}" (كان البوت يظنها: ${fp.detectedReason}${reasonPart}${rulePart})`
+        );
       });
     }
 
@@ -389,5 +393,185 @@ export async function parseTransferWithAiFallback(text: string): Promise<AiTrans
   } catch (err) {
     logger.warn({ err }, 'Gemini AI transfer fallback failed safely');
     return null;
+  }
+}
+
+const OwnerReasonRuleSchema = z.object({
+  ruleType: z
+    .enum(['customer_discount', 'distributor_link', 'shipping_or_addon', 'product_alias', 'general_note'])
+    .default('general_note'),
+  customerName: z.string().default(''),
+  distributorName: z.string().default(''),
+  discountPct: z.number().min(0).max(30).nullable().default(null),
+  productKeyword: z.string().default(''),
+  minQty: z.number().int().positive().nullable().default(null),
+  deltaAmount: z.number().nullable().default(null),
+  erpProductName: z.string().default(''),
+  unitPrice: z.number().positive().nullable().default(null),
+  summaryAr: z.string().default(''),
+  applyActionAr: z.string().default(''),
+});
+
+export type AnalyzedOwnerLearningRule = z.infer<typeof OwnerReasonRuleSchema>;
+
+function fallbackAnalyzeOwnerReason(
+  ownerReason: string,
+  context: { customerName?: string; diff?: number }
+): AnalyzedOwnerLearningRule {
+  const norm = normalizeArabicDigits(ownerReason || '').trim();
+  // 1. Discount percentage pattern ("خصم 8%" / "خصمه 6")
+  const discMatch = norm.match(/(?:خصم[هو]?|نسب[ةه]\s*ال?خصم)\s*[:/\-\s]*(\d+(?:\.\d+)?)\s*%?/i);
+  if (discMatch) {
+    const pct = parseFloat(discMatch[1]);
+    if (pct >= 0 && pct <= 25) {
+      const cust = context.customerName || '';
+      return {
+        ruleType: 'customer_discount',
+        customerName: cust,
+        distributorName: '',
+        discountPct: pct,
+        productKeyword: '',
+        minQty: null,
+        deltaAmount: null,
+        erpProductName: '',
+        unitPrice: null,
+        summaryAr: cust ? `نسبة خصم العميل (${cust}) = ${pct}%` : `قاعدة خصم ${pct}%`,
+        applyActionAr: `سيتم اعتماد خصم ${pct}% تلقائياً في طلبيات ${cust || 'هذا النمط'} القادمة`,
+      };
+    }
+  }
+  // 2. Distributor link ("تبع الموزع ..." / "تبع حلمي" / "تبع النمر")
+  const distMatch = norm.match(/(?:تبع|تابع\s*ل(?:لموزع)?|عميل\s*عند)\s*(?:الموزع\s*)?([\u0621-\u064A\s]{3,35})/i);
+  if (distMatch) {
+    const dist = distMatch[1].trim();
+    const cust = context.customerName || '';
+    return {
+      ruleType: 'distributor_link',
+      customerName: cust,
+      distributorName: dist,
+      discountPct: null,
+      productKeyword: '',
+      minQty: null,
+      deltaAmount: null,
+      erpProductName: '',
+      unitPrice: null,
+      summaryAr: `العميل (${cust || 'المذكور'}) تابع للموزع (${dist})`,
+      applyActionAr: `سيتم ربط العميل بالموزع (${dist}) وتطبيق خصم وتحويلات الموزع تلقائياً`,
+    };
+  }
+  // 3. Shipping / addon amount ("شحن 150" / "بروة 85")
+  const shipMatch = norm.match(/(?:شحن|توصيل|نولون|بروه|بروة|اضاف[ةه]|إضاف[ةه])\s*[:/\-\s]*(\d+(?:\.\d+)?)/i);
+  if (shipMatch) {
+    const delta = parseFloat(shipMatch[1]);
+    return {
+      ruleType: 'shipping_or_addon',
+      customerName: context.customerName || '',
+      distributorName: '',
+      discountPct: null,
+      productKeyword: '',
+      minQty: null,
+      deltaAmount: delta,
+      erpProductName: '',
+      unitPrice: null,
+      summaryAr: `إضافة شحن/ملحقات بقيمة ${delta} ج.م${context.customerName ? ` للعميل (${context.customerName})` : ''}`,
+      applyActionAr: `سيتم مراعاة إضافة ${delta} ج.م في المراجعات القادمة`,
+    };
+  }
+  return {
+    ruleType: 'general_note',
+    customerName: context.customerName || '',
+    distributorName: '',
+    discountPct: null,
+    productKeyword: '',
+    minQty: null,
+    deltaAmount: context.diff ?? null,
+    erpProductName: '',
+    unitPrice: null,
+    summaryAr: norm.slice(0, 140),
+    applyActionAr: 'تم حفظ السبب في ذاكرة التعلّم وسيراعيه البوت في المرات القادمة',
+  };
+}
+
+/**
+ * Analyzes an owner's free-text rejection reason from Telegram and converts it into
+ * an actionable structured rule (discount override, distributor link, shipping addon,
+ * product alias, or general guidance) that the bot applies automatically in the future.
+ */
+export async function analyzeOwnerLearningReason(params: {
+  ownerReason: string;
+  cardKind: string;
+  rawMessage: string;
+  detectedReason: string;
+  customerName?: string;
+  expectedCollection?: number;
+  actualCollection?: number;
+  diff?: number;
+}): Promise<AnalyzedOwnerLearningRule> {
+  const fallback = fallbackAnalyzeOwnerReason(params.ownerReason, {
+    customerName: params.customerName,
+    diff: params.diff,
+  });
+  if (!isGeminiConfigured() || !params.ownerReason.trim()) return fallback;
+
+  const prompt = `أنت عقل التعلّم الذاتي لبوت مراقبة طلبيات وتحويلات فرع وسط الدلتا (شركة الحرمين للدهانات).
+المدير رفض تنبيهاً من البوت وكتب السبب التالي ليعلّم البوت ألا يكرر هذا التنبيه الخاطئ مستقبلاً.
+
+سياق البطاقة التي رفضها المدير:
+- نوع التنبيه: ${params.cardKind}
+- اسم العميل: ${params.customerName || 'غير محدد'}
+- رسالة الموظف الأصلية: ${params.rawMessage.slice(0, 300)}
+- ملاحظة البوت: ${params.detectedReason.slice(0, 300)}
+${params.expectedCollection !== undefined ? `- المتوقع من البوت: ${params.expectedCollection} ج.م | تحصيل الموظف: ${params.actualCollection} ج.م | الفرق: ${params.diff} ج.م` : ''}
+
+سبب المدير (الدرس المطلوب تعلّمه):
+"""
+${params.ownerReason.trim()}
+"""
+
+استخرج قاعدة منظمة بصيغة JSON فقط بدون markdown:
+{
+  "ruleType": "customer_discount | distributor_link | shipping_or_addon | product_alias | general_note",
+  "customerName": "اسم العميل المستهدف إن وجد أو فارغ",
+  "distributorName": "اسم الموزع (مثل احمد عادل النمر أو حلمي) إذا كان السبب أن العميل تبع موزع",
+  "discountPct": null أو رقم النسبة المئوية (مثلاً 8 للـ 8%),
+  "productKeyword": "كلمة الصنف إن كانت القاعدة خاصة بصنف معين",
+  "minQty": null أو الحد الأدنى للكمية إن ذُكر,
+  "deltaAmount": null أو مبلغ الإضافة/الشحن بالجنيه,
+  "erpProductName": "اسم الصنف في الـ ERP إذا كان السبب توضيح صنف",
+  "unitPrice": null أو سعر الوحدة إن ذكره المدير,
+  "summaryAr": "ملخص واضح ومختصر للقاعدة التي تعلمتها في سطر واحد",
+  "applyActionAr": "كيف سيطبق البوت هذه القاعدة تلقائياً في المرات القادمة"
+}
+قواعد:
+- اختر customer_discount إذا ذكر المدير نسبة خصم جديدة أو خاصة للعميل أو لصنف/كمية.
+- اختر distributor_link إذا ذكر المدير أن العميل تابع لموزع معين.
+- اختر shipping_or_addon إذا ذكر المدير أن الفرق مصاريف شحن أو بروة بمقابل أو إضافة ثابتة.
+- اختر product_alias إذا أوضح المدير أن كلمة معينة تقصد صنفاً أو سعراً محدداً.
+- في باقي الحالات (مثل عربون لم يُسجل بعد، حساب قديم، أو قاعدة تنسيق رسالة) اختر general_note.`;
+
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${env.GEMINI_TEXT_MODEL}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
+      }),
+    });
+    if (!res.ok) return fallback;
+    const json = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const raw = json.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    if (!raw) return fallback;
+    const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+    const parsed = OwnerReasonRuleSchema.parse(JSON.parse(cleaned));
+    if (!parsed.summaryAr) parsed.summaryAr = fallback.summaryAr;
+    if (!parsed.applyActionAr) parsed.applyActionAr = fallback.applyActionAr;
+    return parsed;
+  } catch (err) {
+    logger.warn({ err }, 'analyzeOwnerLearningReason failed, using deterministic fallback');
+    return fallback;
   }
 }

@@ -35,6 +35,8 @@ export interface OrderItem {
   quantity: number;
   description: string;
   raw: string;
+  weight?: string;
+  unitType?: 'bag' | 'bucket' | 'gallon' | 'jumbo' | 'carton' | 'piece' | 'kg';
 }
 
 export interface BotOrder {
@@ -170,6 +172,7 @@ export interface ErpCustomer {
   address?: string | null;
   opening_balance?: number | null;
   current_balance?: number | null;
+  discount_rate?: number | null;
 }
 
 export interface ErpInvoice {
@@ -179,6 +182,8 @@ export interface ErpInvoice {
   customer_id?: string | null;
   customer_name?: string | null;
   sales_rep?: string | null;
+  gross_amount?: number | null;
+  discount_amount?: number | null;
   net_amount?: number | null;
   delivery_status?: string | null;
   status?: string | null;

@@ -148,14 +148,14 @@ export async function syncFromERP(): Promise<{
     erpReturns,
   ] = await Promise.all([
     erpReadOnlyGetAll<ErpCustomer>(
-      'customers?select=id,name,phone,address,opening_balance,current_balance&order=name.asc'
+      'customers?select=id,name,phone,address,opening_balance,current_balance,discount_rate&order=name.asc'
     ),
     erpReadOnlyGetAll<Record<string, unknown>>('products?select=*&order=id.asc'),
     erpReadOnlyGetAll<ErpInvoice>(
-      'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,net_amount,delivery_status,status&is_deleted=is.false&date=gte.2026-10-01&order=date.desc,id.desc'
+      'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,gross_amount,discount_amount,net_amount,delivery_status,status&is_deleted=is.false&date=gte.2026-10-01&order=date.desc,id.desc'
     ).catch(() =>
       erpReadOnlyGetAll<ErpInvoice>(
-        'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,net_amount,delivery_status,status&deleted_at=is.null&date=gte.2026-10-01&order=date.desc,id.desc'
+        'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,gross_amount,discount_amount,net_amount,delivery_status,status&deleted_at=is.null&date=gte.2026-10-01&order=date.desc,id.desc'
       )
     ),
     erpReadOnlyGetAll<ErpSyncCache['collections'][number]>(

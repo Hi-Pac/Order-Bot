@@ -9,6 +9,7 @@ import {
   mergeDistributorSubCustomers,
 } from '../services/distributors';
 import { buildApprovalTelegramHtml } from '../services/hitl-approval';
+import { auditOrderPricing } from '../services/order-pricing';
 import { computeReconciliation, normalizePeriodYm } from '../services/reconciliation';
 import { compareReceiptWithText } from '../services/vision-audit';
 import { BotOrder, BotOutflow, BotTransfer, ErpSyncCache } from '../types/models';
@@ -460,4 +461,104 @@ test('Cancelled transfers (status === ملغي) are excluded from Audit, Office 
   // Net balance = 5000 - 2000 = 3000 (cancelled 9999 excluded!)
   assert.equal(rec.rows[0].transfersTotal, 2000);
   assert.equal(rec.rows[0].netBalance, 3000);
+});
+
+test('Order Pricing Audit verifies ERP catalog + customer discount + deposit deduction + learned rules + catches real mistakes', () => {
+  const erpCache: ErpSyncCache = {
+    last_sync_at: '2026-12-07T00:00:00Z',
+    customers: [
+      { id: 'c_r', name: 'رضا الخضري', discount_rate: 3, current_balance: 0 },
+      { id: 'c_a', name: 'محمد العربي', discount_rate: 7, current_balance: 0 },
+      { id: 'c_u', name: 'ام هاني', discount_rate: 0, current_balance: 0 },
+    ],
+    products: [
+      { id: 'p1', name: 'شيكارة جرافيتو 16ك', unit: 'شيكارة', weight: '16 كجم', agent_price: 248 },
+      { id: 'p2', name: 'بستلة جرافيتو 16ك', unit: 'بستلة', weight: '16 كجم', agent_price: 300 },
+      { id: 'p3', name: 'شيكارة جرافيتو الحرمين 20ك', unit: 'شيكارة', weight: '20 كجم', agent_price: 310 },
+      { id: 'p4', name: 'شيكاره بايستون', unit: 'شيكارة', weight: '16 كجم', agent_price: 330 },
+    ],
+    in_progress_invoices: [],
+    recent_invoices: [],
+    collections: [],
+    wallet_ledger: [],
+    factory_payments: [],
+    office_payments: [],
+  };
+
+  // 1. Exact match with 3% discount rounded up to nearest 5 EGP (20 * 248 * 0.97 = 4811.2 -> 4815)
+  const okOrder = baseOrder({
+    id: 'ORD-OK',
+    customer_name: 'ا/رضا الخضري',
+    raw_part1: 'عدد 20 ش كود G85\nوزن الشكارة 16ك\nا/رضا الخضري',
+    collection_amount: 4815,
+  });
+  const okRes = auditOrderPricing({ order: okOrder, erpCache, transfers: [] });
+  assert.equal(okRes.status, 'ok');
+  assert.equal(okRes.shouldAlertOwner, false);
+
+  // 2. Real mistake: wrote 20 bags in Part 1 but priced 5 bags (1205 EGP) -> MUST alert owner!
+  const mistakeOrder = baseOrder({
+    id: 'ORD-ERR',
+    customer_name: 'ا/رضا الخضري',
+    raw_part1: 'عدد 20 ش كود G85\nوزن الشكارة 16ك\nا/رضا الخضري',
+    collection_amount: 1205,
+  });
+  const errRes = auditOrderPricing({ order: mistakeOrder, erpCache, transfers: [] });
+  assert.equal(errRes.status, 'mismatch');
+  assert.equal(errRes.shouldAlertOwner, true);
+  assert.ok(errRes.diff < -3500);
+
+  // 3. Deposit deducted cleanly: 480 bags * 330 * 0.93 = 147,312 - 100,000 transfer = 47,310!
+  const depositOrder = baseOrder({
+    id: 'ORD-DEP',
+    message_ts: '2026-12-06T12:00:00+02:00',
+    customer_name: 'ا/محمد العربي',
+    raw_part1: 'عدد 300 ش كود 5142\nعدد 180 ش كود 5101\nوزن الشكارة 16ك\nا/محمد العربي',
+    collection_amount: 47310,
+  });
+  const depRes = auditOrderPricing({
+    order: depositOrder,
+    erpCache,
+    transfers: [
+      baseTransfer({
+        id: 'IN-TRF-0612-001',
+        message_ts: '2026-12-06T10:00:00+02:00',
+        customer_name: 'محمد العربي',
+        amount: 100000,
+      }),
+    ],
+  });
+  assert.equal(depRes.status, 'ok_after_deposit');
+  assert.equal(depRes.shouldAlertOwner, false);
+  assert.equal(depRes.matchedDepositAmount, 100000);
+
+  // 4. Owner-taught learned rule: "أم هاني خصمها 7%" suppresses false alert automatically!
+  const learnedOrder = baseOrder({
+    id: 'ORD-LRN',
+    customer_name: 'ا/ ام هاني',
+    raw_part1: 'عدد 15 ش كود G85\nوزن الشكارة 16ك\nا/ ام هاني',
+    collection_amount: 3460, // 15 * 248 * 0.93 = 3459.6
+  });
+  const withoutRule = auditOrderPricing({ order: learnedOrder, erpCache, transfers: [], learnedRules: [] });
+  assert.equal(withoutRule.shouldAlertOwner, true);
+
+  const withRule = auditOrderPricing({
+    order: learnedOrder,
+    erpCache,
+    transfers: [],
+    learnedRules: [
+      {
+        id: 'PR-TEST1',
+        type: 'customer_discount',
+        customerName: 'ام هاني',
+        discountPct: 7,
+        summaryAr: 'نسبة خصم العميل (ام هاني) = 7%',
+        rawOwnerReason: 'أم هاني خصمها 7%',
+        createdAt: '2026-12-07T00:00:00Z',
+        createdBy: 'المدير',
+      },
+    ],
+  });
+  assert.equal(withRule.status, 'ok_learned_rule');
+  assert.equal(withRule.shouldAlertOwner, false);
 });

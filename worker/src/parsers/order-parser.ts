@@ -191,9 +191,32 @@ export function parsePart1(text: string): ParsedOrderPart1 {
       continue;
     }
 
-    const weightMatch = normLine.match(/وزن\s*(?:الشي?كار[ةه]|البستل[ةه]|البرميل|الجردل|العلب[ةه])\s*[:/]?\s*([^\n]+)/);
+    const weightMatch = normLine.match(
+      /وزن\s*(الشي?كار[ةه]|البستل[ةه]|الجالون|البرميل|الجردل|العلب[ةه]|الكرتون[ةه])\s*[:/]?\s*([^\n]+)/
+    );
     if (weightMatch) {
-      result.weight = weightMatch[1].trim();
+      const targetUnitLabel = weightMatch[1];
+      const wVal = weightMatch[2].trim();
+      if (!result.weight || /شي?كار/.test(targetUnitLabel)) {
+        result.weight = wVal;
+      }
+      const targetUnit: OrderItem['unitType'] | null = /شي?كار/.test(targetUnitLabel)
+        ? 'bag'
+        : /بستل|جردل|برميل/.test(targetUnitLabel)
+          ? 'bucket'
+          : /جالون/.test(targetUnitLabel)
+            ? 'gallon'
+            : /كرتون/.test(targetUnitLabel)
+              ? 'carton'
+              : null;
+      // Attach weight to all preceding items of matching unit (or unset unit) that don't have a weight yet
+      for (let idx = result.items.length - 1; idx >= 0; idx--) {
+        const it = result.items[idx];
+        if (it.weight) break;
+        if (!targetUnit || !it.unitType || it.unitType === targetUnit) {
+          it.weight = wVal;
+        }
+      }
       continue;
     }
 
@@ -226,15 +249,38 @@ export function parsePart1(text: string): ParsedOrderPart1 {
     }
 
     const cleanItemLine = normLine.replace(/^[◀️⬅️➡️▶️📌⚠️•\-\s]+/, '').trim();
-    const itemMatch = cleanItemLine.match(/(?:-\s*)?عدد\s*(\d+)\s*(?:[^\n]*?)\s*(كود\s*[\w\d]+|[^\n]+)?/i);
+    const itemMatch = cleanItemLine.match(/(?:-\s*)?عدد\s*(\d+)\s*(?:[^\n]*?)\s*(كود\s*[\w\d-]+|[^\n]+)?/i);
     if (
       itemMatch &&
-      (cleanItemLine.includes('كود') || cleanItemLine.includes('ب') || cleanItemLine.includes('ش') || cleanItemLine.includes('عدد'))
+      (cleanItemLine.includes('كود') ||
+        cleanItemLine.includes('ب') ||
+        cleanItemLine.includes('ش') ||
+        cleanItemLine.includes('ج') ||
+        cleanItemLine.includes('عدد'))
     ) {
+      const desc = cleanItemLine.replace(/^(?:-\s*)?عدد\s*\d+\s*/, '').trim();
+      const unitType: OrderItem['unitType'] = /^(?:ش(?:\s|$)|شي?كار)/.test(desc)
+        ? 'bag'
+        : /^(?:ب(?:\s|$)|بستل|جردل)/.test(desc)
+          ? 'bucket'
+          : /^(?:ج(?:\s|$)|جالون)/.test(desc)
+            ? 'gallon'
+            : /جامبو/.test(desc)
+              ? 'jumbo'
+              : /كرتون/.test(desc)
+                ? 'carton'
+                : /كيلو|كجم/.test(desc)
+                  ? 'kg'
+                  : /بروه|بروة|رول|فرش/.test(desc)
+                    ? 'piece'
+                    : undefined;
+      const inlineWeight = desc.match(/(\d+\s*ك(?:جم|يلو)?)/i)?.[1];
       result.items.push({
         quantity: parseInt(itemMatch[1], 10),
-        description: cleanItemLine.replace(/^(?:-\s*)?عدد\s*\d+\s*/, '').trim(),
+        description: desc,
         raw: cleanItemLine,
+        ...(unitType ? { unitType } : {}),
+        ...(inlineWeight ? { weight: inlineWeight } : {}),
       });
       continue;
     }
@@ -249,7 +295,7 @@ export function parsePart1(text: string): ParsedOrderPart1 {
     }
 
     const isInstructionOrNote =
-      /(?:برجاء|يرجى|يرجي|خروج|تخرج|يخرج|للاهمي[ةه]|للأهمي[ةه]|القصو[ىي]|ضرور[ىي]|ملاحظ|ملحوظ|توصيل|استعجال|الاتصال|التواصل|الفرع|التحصيل|السبت|الاحد|الأحد|الاثنين|الاتنين|الثلاثاء|التلات|الاربعاء|الأربعاء|الخميس|الجمعه|الجمعة|وزن|شي?كار|بستل|برميل|جردل|كود|عدد|حصو|هدي[ةه]|بروه|كتالوج|شحن|موقف|تاريخ)/i.test(
+      /(?:برجاء|يرجى|يرجي|خروج|تخرج|يخرج|للاهمي[ةه]|للأهمي[ةه]|القصو[ىي]|ضرور[ىي]|ملاحظ|ملحوظ|توصيل|استعجال|الاتصال|التواصل|الفرع|التحصيل|بدون\s*تحصيل|خالص|السبت|الاحد|الأحد|الاثنين|الاتنين|الثلاثاء|التلات|الاربعاء|الأربعاء|الخميس|الجمعه|الجمعة|وزن|شي?كار|بستل|برميل|جردل|جالون|كود|عدد|حصو|خلط[ةه]|عادي[ةه]|مخصوص|سوبر|اكريليك|هدي[ةه]|بروه|كتالوج|شحن|موقف|تاريخ|التعريف[ىي]|مدرس[ةه]|مسجد|كنيس[ةه]|جامع|معهد|بجوار|شارع|قري[ةه]|عزب[ةه]|مركز|محافظ[ةه])/i.test(
         line
       );
     if (!result.customerName && !isInstructionOrNote && /^[ء-ي\s]{4,35}$/.test(line)) {
