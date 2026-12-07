@@ -1,6 +1,7 @@
 import { findMatchingCustomer, loadErpCache } from '../lib/erp-client';
 import { getSettings } from '../lib/supabase';
 import { normalizeArabicName, round2, toCairoYMD } from '../parsers/normalize';
+import { extractCashDepositFromText } from '../parsers/order-parser';
 import { db } from '../repositories/db';
 import {
   discoverDistributorSuggestions,
@@ -35,17 +36,36 @@ function addDaysYMD(ymd: string, delta: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-export function isOfficeWalletTransfer(t: Pick<BotTransfer, 'recipient' | 'account_type'>): boolean {
+export function isOfficeWalletTransfer(
+  t: Pick<BotTransfer, 'recipient' | 'account_type'> & Partial<Pick<BotTransfer, 'method_key' | 'method'>>
+): boolean {
   const r = (t.recipient || '').toLowerCase();
   const acc = (t.account_type || '').toLowerCase();
-  if (r.includes('أبو العز') || r.includes('ابو العز') || r.includes('عادل') || r.includes('مصنع')) {
+  const mk = (t.method_key || '').toLowerCase();
+  const md = (t.method || '').toLowerCase();
+  if (
+    r.includes('أبو العز') ||
+    r.includes('ابو العز') ||
+    r.includes('عادل') ||
+    r.includes('مصنع') ||
+    r.includes('خزين') ||
+    r.includes('نقد') ||
+    acc.includes('خزين') ||
+    acc.includes('نقد') ||
+    mk === 'نقدي' ||
+    mk === 'شيك' ||
+    md.includes('نقد') ||
+    md.includes('شيك')
+  ) {
     return false;
   }
   if (acc.startsWith('محفظة_المكتب')) return true;
   return r.includes('محفظة المكتب') || /فو?ا?د[ا]?فون\s*(?:كاش|1|2)/i.test(r);
 }
 
-export function isOfficeWalletOutflow(o: Pick<BotOutflow, 'channel' | 'sender' | 'type' | 'notes'>): boolean {
+export function isOfficeWalletOutflow(
+  o: Pick<BotOutflow, 'channel' | 'sender' | 'type' | 'notes'> & Partial<Pick<BotOutflow, 'method_key'>>
+): boolean {
   const ch = (o.channel || '').toLowerCase();
   const sn = (o.sender || '').toLowerCase();
   const tp = (o.type || '').toLowerCase();
@@ -61,6 +81,9 @@ export function isOfficeWalletOutflow(o: Pick<BotOutflow, 'channel' | 'sender' |
     return false;
   }
   if (ch.includes('عادل') || sn.includes('adel') || tp.includes('عادل') || nt.includes('عادل')) {
+    return false;
+  }
+  if ((ch.includes('خزين') || (o.method_key || '') === 'نقدي') && !tp.includes('إكرامية')) {
     return false;
   }
   return (
@@ -216,14 +239,21 @@ export function computeCrossAudit(input: CrossAuditInput) {
     opts: { viaDistributor?: string | null; suggested?: boolean } = {}
   ) => {
     const botAmt = round2(Number(bo.collection_amount) || 0);
+    const inlineCashDeposit = extractCashDepositFromText(`${bo.raw_part1 || ''}\n${bo.raw_part2 || ''}`);
     const botStatus = bo.status === 'قيد التشغيل' ? 'in_progress' : 'delivered';
     const erpAmt = round2(Number(best.net_amount) || 0);
     const erpDeliv = (best.delivery_status || 'delivered') === 'in_progress' ? 'in_progress' : 'delivered';
     const erpStatusLabel = erpDeliv === 'in_progress' ? 'قيد التشغيل' : 'تم التسليم';
-    const diff = round2(botAmt - erpAmt);
+    const effectiveBotAmt = inlineCashDeposit > 0 && Math.abs(botAmt + inlineCashDeposit - erpAmt) <= AMOUNT_TOLERANCE + 5
+      ? round2(botAmt + inlineCashDeposit)
+      : botAmt;
+    const diff = round2(effectiveBotAmt - erpAmt);
 
     let auditStatus = 'matched';
     const notes: string[] = [];
+    if (inlineCashDeposit > 0 && effectiveBotAmt !== botAmt) {
+      notes.push(`شامل عربون نقدي بالمكتب (${inlineCashDeposit.toLocaleString('en-US')} ج.م)`);
+    }
 
     if (opts.suggested) {
       auditStatus = 'suggested_match';

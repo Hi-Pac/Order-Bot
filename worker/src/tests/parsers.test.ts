@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  extractCashDepositFromText,
   isOrderPart1,
   isOrderPart2,
   parseOrder,
@@ -238,4 +239,20 @@ test('Order-agnostic smart transfer parser handles shuffled lines, missing state
     `التحصيل 27550ج\n01006045110`
   );
   assert.equal(p1General.customerName, 'اللواء/ السيد العشري');
+
+  // Cash transfer (Solution #2) MUST route to 'خزينة المكتب (نقدي)' / 'خزينة_نقدي', NEVER Office Vodafone Wallet!
+  const cashTrf = parseUnifiedTransfer(
+    `وارد\nأ/ جوزيف\nنقدي\n1000\nالمكتب\nعربون نقدي بالمكتب`
+  );
+  assert.equal(cashTrf.isValid, true);
+  assert.equal(cashTrf.amount, 1000);
+  assert.equal(cashTrf.methodKey, 'نقدي');
+  assert.equal(cashTrf.recipient, 'خزينة المكتب (نقدي)');
+  assert.equal(cashTrf.accountType, 'خزينة_نقدي');
+
+  // Inline cash deposit (Solution #1) extracts deposit cleanly without confusing remaining collection or phone
+  assert.equal(extractCashDepositFromText('التحصيل 650\nعربون نقدي 1000\n01001234567'), 1000);
+  assert.equal(extractCashDepositFromText('مدفوع 1000 كاش بالمكتب - الباقي 650'), 1000);
+  const parsedSplit = parseOrder('عدد 5 ش كود 5138\nا/ جوزيف', 'مدفوع 1000 كاش - الباقي 650\n01001234567');
+  assert.equal(parsedSplit.collectionAmount, 650);
 });

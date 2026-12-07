@@ -3,12 +3,13 @@ import { isBotSupabaseConfigured } from '../config/env';
 import { logger } from '../lib/logger';
 import { getBotSupabase } from '../lib/supabase';
 import { normalizeAlef, normalizeArabicDigits, normalizeArabicName, round2 } from '../parsers/normalize';
-import { parsePart1 } from '../parsers/order-parser';
+import { extractCashDepositFromText, parsePart1 } from '../parsers/order-parser';
 import {
   BotOrder,
   BotTransfer,
   CustomerAliasEntry,
   DistributorGroup,
+  ErpCollection,
   ErpCustomer,
   ErpInvoice,
   ErpSyncCache,
@@ -682,6 +683,52 @@ function findMatchingDepositTransfers(params: {
   return null;
 }
 
+function findMatchingErpCollections(params: {
+  customerRaw: string;
+  erpCustomerId: string | null;
+  erpCustomerName: string | null;
+  distributorName: string | null;
+  orderTsIso: string;
+  neededDeposit: number;
+  collections: ErpCollection[];
+}): { amount: number; ids: string[]; methodLabel: string } | null {
+  const { customerRaw, erpCustomerId, erpCustomerName, distributorName, orderTsIso, neededDeposit, collections } = params;
+  if (neededDeposit <= 0 || !collections?.length) return null;
+  const orderMs = new Date(orderTsIso).getTime() || Date.now();
+  const names = [customerRaw, erpCustomerName || '', distributorName || '']
+    .map((n) => canonicalArabicPersonName(n))
+    .filter((n) => n.length >= 3);
+
+  const nearby = collections.filter((c) => {
+    const cMs = new Date(`${String(c.date || '').slice(0, 10)}T12:00:00Z`).getTime();
+    if (Number.isNaN(cMs)) return false;
+    const diffDays = (cMs - orderMs) / 86_400_000;
+    if (diffDays < -7 || diffDays > 2) return false;
+    if (erpCustomerId && c.customer_id === erpCustomerId) return true;
+    const cn = canonicalArabicPersonName(c.customer_name || '');
+    if (!cn || cn.length < 3) return false;
+    return names.some((n) => cn === n || (n.length >= 5 && cn.includes(n)) || (cn.length >= 5 && n.includes(cn)));
+  });
+
+  if (!nearby.length) return null;
+  const tol = Math.max(35, neededDeposit * 0.01);
+
+  for (const c of nearby) {
+    const amt = Number(c.amount) || 0;
+    if (Math.abs(amt - neededDeposit) <= tol) {
+      const isCash = /cash|نقد/i.test(String(c.method || ''));
+      return { amount: amt, ids: [c.id], methodLabel: isCash ? 'نقدي بالـ ERP' : 'تحصيل بالـ ERP' };
+    }
+  }
+  if (nearby.length >= 2) {
+    const total = nearby.reduce((s, c) => s + (Number(c.amount) || 0), 0);
+    if (Math.abs(total - neededDeposit) <= tol) {
+      return { amount: total, ids: nearby.map((c) => c.id), methodLabel: 'تحصيلات بالـ ERP' };
+    }
+  }
+  return null;
+}
+
 export function auditOrderPricing(params: {
   order: BotOrder;
   erpCache: ErpSyncCache;
@@ -888,7 +935,20 @@ export function auditOrderPricing(params: {
           neededDeposit: net,
           transfers,
         });
-        if (dep) {
+        const erpDep = !dep
+          ? findMatchingErpCollections({
+              customerRaw: effectiveCustomer,
+              erpCustomerId: erpCust?.id || null,
+              erpCustomerName: erpCust?.name || null,
+              distributorName,
+              orderTsIso: order.message_ts,
+              neededDeposit: net,
+              collections: erpCache.collections || [],
+            })
+          : null;
+        if (dep || erpDep) {
+          const hitAmt = dep ? dep.amount : erpDep!.amount;
+          const hitIds = dep ? dep.ids : erpDep!.ids;
           return {
             orderId: order.id,
             customerRaw: effectiveCustomer,
@@ -902,15 +962,17 @@ export function auditOrderPricing(params: {
             appliedDiscountPct: rate,
             candidateDiscountPcts: candidateRates,
             expectedNetBeforeDeposit: net,
-            matchedDepositAmount: dep.amount,
-            matchedDepositIds: dep.ids,
+            matchedDepositAmount: hitAmt,
+            matchedDepositIds: hitIds,
             expectedCollection: 0,
             actualCollection: 0,
             diff: 0,
             diffPct: 0,
             status: 'ok_prepaid',
             shouldAlertOwner: false,
-            explanationAr: `خالص الثمن — تم التحقق من وجود تحويل مطابق بقيمة ${dep.amount.toLocaleString('en-US')} ج.م`,
+            explanationAr: dep
+              ? `خالص الثمن — تم التحقق من وجود تحويل مطابق بقيمة ${hitAmt.toLocaleString('en-US')} ج.م`
+              : `خالص الثمن — تم التحقق من وجود ${erpDep!.methodLabel} مطابق بقيمة ${hitAmt.toLocaleString('en-US')} ج.م`,
           };
         }
       }
@@ -1014,7 +1076,44 @@ export function auditOrderPricing(params: {
     }
   }
 
-  // Case 3: Check Deposit Deduction (actualCollection < expectedNet)
+  // Case 2.5 (Solution #1): Inline Cash / Office Deposit written right inside the Order text (e.g. "التحصيل 650\nعربون نقدي 1000")
+  const inlineCashDeposit = extractCashDepositFromText(`${rawPart1}\n${rawPart2}`);
+  if (inlineCashDeposit > 0) {
+    const totalWithCash = round2(actualCollection + inlineCashDeposit);
+    for (const rate of candidateRates) {
+      const net = round2(grossTotal * (1 - rate / 100));
+      const tol = Math.max(20, net * 0.0075);
+      if (Math.abs(totalWithCash - net) <= tol) {
+        const expCol = round2(net - inlineCashDeposit);
+        const diff = round2(actualCollection - expCol);
+        return {
+          orderId: order.id,
+          customerRaw: effectiveCustomer,
+          resolvedErpCustomer: erpCust?.name || null,
+          resolvedDistributor: distributorName,
+          lines,
+          allItemsMapped,
+          unmappedItems,
+          grossTotal,
+          profileDiscountPct,
+          appliedDiscountPct: rate,
+          candidateDiscountPcts: candidateRates,
+          expectedNetBeforeDeposit: net,
+          matchedDepositAmount: inlineCashDeposit,
+          matchedDepositIds: ['INLINE_CASH'],
+          expectedCollection: expCol,
+          actualCollection,
+          diff,
+          diffPct: expCol > 0 ? round2((diff / expCol) * 100) : 0,
+          status: 'ok_after_deposit',
+          shouldAlertOwner: false,
+          explanationAr: `مطابق بعد احتساب عربون/دفعة نقدية بالمكتب (${inlineCashDeposit.toLocaleString('en-US')} ج.م) مذكورة برسالة الطلبية`,
+        };
+      }
+    }
+  }
+
+  // Case 3: Check Deposit Deduction (Solution #2 WhatsApp Transfers/Cash + Solution #3 ERP Collections safety net!)
   for (const rate of candidateRates) {
     const net = round2(grossTotal * (1 - rate / 100));
     if (actualCollection < net - 30) {
@@ -1051,7 +1150,43 @@ export function auditOrderPricing(params: {
           diffPct: expCol > 0 ? round2((diff / expCol) * 100) : 0,
           status: 'ok_after_deposit',
           shouldAlertOwner: false,
-          explanationAr: `مطابق بعد خصم عربون/تحويل مسجل بقيمة ${dep.amount.toLocaleString('en-US')} ج.م`,
+          explanationAr: `مطابق بعد خصم عربون/دفعة مسجلة في جروب التحويلات بقيمة ${dep.amount.toLocaleString('en-US')} ج.م`,
+        };
+      }
+      const erpDep = findMatchingErpCollections({
+        customerRaw: effectiveCustomer,
+        erpCustomerId: erpCust?.id || null,
+        erpCustomerName: erpCust?.name || null,
+        distributorName,
+        orderTsIso: order.message_ts,
+        neededDeposit,
+        collections: erpCache.collections || [],
+      });
+      if (erpDep) {
+        const expCol = round2(net - erpDep.amount);
+        const diff = round2(actualCollection - expCol);
+        return {
+          orderId: order.id,
+          customerRaw: effectiveCustomer,
+          resolvedErpCustomer: erpCust?.name || null,
+          resolvedDistributor: distributorName,
+          lines,
+          allItemsMapped,
+          unmappedItems,
+          grossTotal,
+          profileDiscountPct,
+          appliedDiscountPct: rate,
+          candidateDiscountPcts: candidateRates,
+          expectedNetBeforeDeposit: net,
+          matchedDepositAmount: erpDep.amount,
+          matchedDepositIds: erpDep.ids,
+          expectedCollection: expCol,
+          actualCollection,
+          diff,
+          diffPct: expCol > 0 ? round2((diff / expCol) * 100) : 0,
+          status: 'ok_after_deposit',
+          shouldAlertOwner: false,
+          explanationAr: `مطابق بعد خصم ${erpDep.methodLabel} مسجل بقيمة ${erpDep.amount.toLocaleString('en-US')} ج.م`,
         };
       }
     }

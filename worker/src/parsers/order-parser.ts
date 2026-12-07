@@ -318,6 +318,37 @@ export function parsePart1(text: string): ParsedOrderPart1 {
   return result;
 }
 
+/**
+ * Extracts an inline cash/office deposit amount mentioned inside an order's Part 1 or Part 2 text.
+ * Supports natural Arabic phrasings like:
+ * - "عربون نقدي 1000" / "عربون كاش 1000" / "عربون 1000 نقدي"
+ * - "مدفوع 1000 نقدي" / "مدفوع كاش 1000" / "دافع 1000 بالمكتب"
+ * - "1000 نقدي بالمكتب" / "+ 1000 كاش" / "بعد خصم 1000 نقدي"
+ */
+export function extractCashDepositFromText(text: string): number {
+  if (!text) return 0;
+  const norm = normalizeArabicDigits(text).replace(/,/g, '');
+  // Strip Egyptian phone numbers first so a phone can never be misread as an amount
+  const cleaned = norm.replace(/01[0125]\d{8}/g, ' ');
+
+  const patterns: RegExp[] = [
+    /(?:عربون|مدفوع|دافع|دفع|مقدم|خصم\s*عربون|تم\s*دفع)\s*(?:نقد[يى]|كاش|بالمكتب|في\s*المكتب|فى\s*المكتب)?\s*[:/\-\s]*(\d+(?:\.\d+)?)\s*(?:ج|جنيه|ج\.م)?\s*(?:نقد[يى]|كاش|بالمكتب|في\s*المكتب|فى\s*المكتب)?/i,
+    /(\d+(?:\.\d+)?)\s*(?:ج|جنيه|ج\.م)?\s*(?:عربون\s*)?(?:نقد[يى]|كاش)(?:\s*(?:بالمكتب|في\s*المكتب|فى\s*المكتب))?/i,
+    /(?:نقد[يى]|كاش)\s*(?:بالمكتب|في\s*المكتب|فى\s*المكتب)?\s*[:/\-\s]*(\d+(?:\.\d+)?)/i,
+  ];
+
+  for (const rx of patterns) {
+    const m = cleaned.match(rx);
+    if (m && m[1]) {
+      const val = parseFloat(m[1]);
+      if (val >= 50 && val < 1_000_000) {
+        return val;
+      }
+    }
+  }
+  return 0;
+}
+
 export function parsePart2(text: string): ParsedOrderPart2 {
   const result: ParsedOrderPart2 = {
     rawPart2: text || '',
@@ -327,7 +358,9 @@ export function parsePart2(text: string): ParsedOrderPart2 {
 
   const norm = normalizeArabicDigits(text || '').replace(/,/g, '');
 
-  const collectionMatch = norm.match(/(?:ال)?تحصيل[ :\-\t/]*([0-9]+(?:\.[0-9]+)?)/);
+  const collectionMatch =
+    norm.match(/(?:ال)?تحصيل[ :\-\t/]*([0-9]+(?:\.[0-9]+)?)/) ||
+    norm.match(/(?:ال)?(?:باقي|باقى|متبقي|متبقى)[ :\-\t/]*([0-9]+(?:\.[0-9]+)?)/);
   if (collectionMatch && !/^01[0125]\d{8}$/.test(collectionMatch[1])) {
     result.collectionAmount = parseFloat(collectionMatch[1]);
   }

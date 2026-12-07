@@ -475,6 +475,14 @@ export function parseUnifiedTransfer(text: string): UnifiedTransferResult {
     resolvedAccount = 'المصنع';
     resolvedChannel = 'تحويل بنكي مباشر للمصنع';
     accountType = 'مصنع';
+  } else if (methodKey === 'نقدي') {
+    resolvedAccount = recLower.includes('مصنع') ? 'المصنع (نقدي)' : 'خزينة المكتب (نقدي)';
+    resolvedChannel = 'نقدي (خزينة المكتب)';
+    accountType = 'خزينة_نقدي';
+  } else if (methodKey === 'شيك') {
+    resolvedAccount = recLower.includes('مصنع') ? 'المصنع (شيك)' : 'شيكات المكتب';
+    resolvedChannel = 'شيك';
+    accountType = 'شيك';
   } else {
     const routingTarget = isOutflow
       ? `${sendLower} ${recLower} ${statementRaw.toLowerCase()}`

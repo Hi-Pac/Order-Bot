@@ -45,6 +45,7 @@ export interface TransferRecord {
   customer_name: string;
   amount: number;
   method: string;
+  method_key?: string;
   recipient: string;
   account_type?: string;
   channel: string;
@@ -65,6 +66,7 @@ export interface OutflowRecord {
   beneficiary: string;
   amount: number;
   method: string;
+  method_key?: string;
   channel: string;
   sender: string;
   whatsapp_msg_id?: string | null;

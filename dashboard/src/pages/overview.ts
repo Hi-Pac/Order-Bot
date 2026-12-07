@@ -25,7 +25,24 @@ export function computeOfficeWalletLive(
     if (ymd && ymd < openingDateYmd) continue;
     const r = (t.recipient || '').toLowerCase();
     const acc = (t.account_type || '').toLowerCase();
-    if (r.includes('أبو العز') || r.includes('ابو العز') || r.includes('عادل') || r.includes('مصنع')) continue;
+    const mk = (t.method_key || '').toLowerCase();
+    const md = (t.method || '').toLowerCase();
+    if (
+      r.includes('أبو العز') ||
+      r.includes('ابو العز') ||
+      r.includes('عادل') ||
+      r.includes('مصنع') ||
+      r.includes('خزين') ||
+      r.includes('نقد') ||
+      acc.includes('خزين') ||
+      acc.includes('نقد') ||
+      mk === 'نقدي' ||
+      mk === 'شيك' ||
+      md.includes('نقد') ||
+      md.includes('شيك')
+    ) {
+      continue;
+    }
     if (
       acc.startsWith('محفظة_المكتب') ||
       r.includes('محفظة المكتب') ||
@@ -55,6 +72,7 @@ export function computeOfficeWalletLive(
       continue;
     }
     if (ch.includes('عادل') || sn.includes('adel') || tp.includes('عادل') || nt.includes('عادل')) continue;
+    if ((ch.includes('خزين') || (o.method_key || '') === 'نقدي') && !tp.includes('إكرامية')) continue;
     if (
       ch.includes('مكتب') ||
       /فو?ا?د[ا]?فون\s*(?:كاش|1|2)/i.test(ch) ||

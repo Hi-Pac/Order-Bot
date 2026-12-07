@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { computeErpWalletRunningBalances } from '../lib/erp-client';
-import { computeCrossAudit } from '../services/audit-engine';
+import { computeCrossAudit, isOfficeWalletTransfer } from '../services/audit-engine';
 import {
   discoverDistributorSuggestions,
   findDistributorForCustomer,
@@ -628,4 +628,52 @@ test('Order Pricing Audit verifies ERP catalog + customer discount + deposit ded
   assert.equal(g1026Res.lines[0].matchedProductName, 'شيكارة جرافيتو ابيض ( 1026 )');
   assert.equal(g1026Res.status, 'ok_after_deposit');
   assert.equal(g1026Res.shouldAlertOwner, false);
+
+  // 8. Cash Deposit Solutions 1, 2 & 3 on Joseph (5 * 330 = 1,650; paid 1,000 cash + 650 collection)
+  assert.equal(
+    isOfficeWalletTransfer({
+      recipient: 'خزينة المكتب (نقدي)',
+      account_type: 'خزينة_نقدي',
+      method_key: 'نقدي',
+      method: 'نقدي',
+    }),
+    false
+  );
+  // Solution 1: Inline cash deposit in order text
+  const sol1Res = auditOrderPricing({
+    order: baseOrder({
+      id: 'ORD-JOS-1',
+      customer_name: 'ا/ جوزيف',
+      raw_part1: 'عدد 5 ش كود 5138\nوزن الشكارة 16ك\nا/ جوزيف',
+      raw_part2: 'التحصيل 650\nعربون نقدي 1000',
+      collection_amount: 650,
+    }),
+    erpCache,
+    transfers: [],
+  });
+  assert.equal(sol1Res.status, 'ok_after_deposit');
+  assert.equal(sol1Res.matchedDepositAmount, 1000);
+  assert.equal(sol1Res.shouldAlertOwner, false);
+
+  // Solution 3: Cash collection recorded in ERP collections
+  const sol3Res = auditOrderPricing({
+    order: baseOrder({
+      id: 'ORD-JOS-3',
+      message_ts: '2026-12-07T10:06:00+02:00',
+      customer_name: 'ا/ جوزيف',
+      raw_part1: 'عدد 5 ش كود 5138\nوزن الشكارة 16ك\nا/ جوزيف',
+      raw_part2: 'التحصيل 650',
+      collection_amount: 650,
+    }),
+    erpCache: {
+      ...erpCache,
+      collections: [
+        { id: 'col_cash_1', date: '2026-12-07', customer_name: 'جوزيف', amount: 1000, method: 'cash' },
+      ],
+    },
+    transfers: [],
+  });
+  assert.equal(sol3Res.status, 'ok_after_deposit');
+  assert.equal(sol3Res.matchedDepositAmount, 1000);
+  assert.equal(sol3Res.shouldAlertOwner, false);
 });
