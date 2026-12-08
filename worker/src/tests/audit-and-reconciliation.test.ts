@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { computeErpWalletRunningBalances } from '../lib/erp-client';
+import { computeArbitrationScorecard } from '../services/arbitration';
 import { computeCrossAudit, isOfficeWalletTransfer } from '../services/audit-engine';
 import {
   discoverDistributorSuggestions,
@@ -12,7 +13,14 @@ import { buildApprovalTelegramHtml } from '../services/hitl-approval';
 import { auditOrderPricing } from '../services/order-pricing';
 import { computeReconciliation, normalizePeriodYm } from '../services/reconciliation';
 import { compareReceiptWithText } from '../services/vision-audit';
-import { BotOrder, BotOutflow, BotTransfer, ErpSyncCache } from '../types/models';
+import {
+  ArbitrationDecisionRecord,
+  BotOrder,
+  BotOutflow,
+  BotReceiptAudit,
+  BotTransfer,
+  ErpSyncCache,
+} from '../types/models';
 
 const baseOrder = (overrides: Partial<BotOrder>): BotOrder => ({
   id: 'ORD-261201-1000',
@@ -751,4 +759,208 @@ test('Cancelled outflows ([ملغي]) are excluded from Audit, Office Wallet, an
   assert.equal(res.outflowsAudit.length, 1);
   assert.equal((res.outflowsAudit[0] as { botId?: string }).botId, 'OUT-ACTIVE-1');
 });
+
+test('Phase 2: Cross-Audit enriches rows with erpRecordId, erpCreatedBy, botSender, receiptAudit evidence, and arbitrationScorecard', () => {
+  const receipt: BotReceiptAudit = {
+    id: 'RCP-TEST-1',
+    whatsapp_msg_id: 'msg-trf-99',
+    linked_record_id: 'IN-VF1-0512-001',
+    linked_record_type: 'transfer',
+    date: '05/12/2026',
+    time: '12:00',
+    sender_name: 'أحمد مندوب',
+    storage_path: '2026-12/rcp1.jpg',
+    mime_type: 'image/jpeg',
+    reference_number: 'REF998877',
+    text_data: {},
+    vision: { amount: 5000, detectedChannel: 'محفظة كاش المكتب', referenceNumber: 'REF998877' },
+    audit_status: 'ok',
+    issues: [],
+    resolved: false,
+    resolved_note: '',
+  };
+
+  const res = computeCrossAudit({
+    fromYMD: '2026-12-01',
+    toYMD: '2026-12-10',
+    openingBalance: 0,
+    openingDateYMD: '2026-12-01',
+    distributorGroups: [],
+    orders: [
+      baseOrder({
+        id: 'ORD-P2-1',
+        message_ts: '2026-12-05T10:00:00+02:00',
+        customer_name: 'عميل تجريبي',
+        sender_name: 'مندوب 1',
+        collection_amount: 2000,
+      }),
+    ],
+    transfers: [
+      baseTransfer({
+        id: 'IN-VF1-0512-001',
+        message_ts: '2026-12-05T12:00:00+02:00',
+        customer_name: 'عميل تجريبي',
+        sender_name: 'أحمد مندوب',
+        amount: 5000,
+        whatsapp_msg_id: 'msg-trf-99',
+      }),
+    ],
+    outflows: [],
+    receiptAudits: [receipt],
+    arbitrationLog: [],
+    erpCache: {
+      last_sync_at: '2026-12-08T12:00:00Z',
+      customers: [{ id: 'cust-1', name: 'عميل تجريبي' }],
+      products: [],
+      in_progress_invoices: [],
+      recent_invoices: [
+        {
+          id: 'inv-uuid-1',
+          serial: 'INV-1001',
+          date: '2026-12-05',
+          customer_id: 'cust-1',
+          customer_name: 'عميل تجريبي',
+          sales_rep: 'محمود',
+          created_by: 'سارة محاسبة',
+          net_amount: 2200,
+          delivery_status: 'delivered',
+          status: 'active',
+        },
+      ],
+      collections: [
+        {
+          id: 'col-uuid-1',
+          date: '2026-12-05',
+          customer_id: 'cust-1',
+          customer_name: 'عميل تجريبي',
+          amount: 4500,
+          method: 'vodafone',
+          employee: 'كريم حسابات',
+        },
+      ],
+      wallet_ledger: [],
+      factory_payments: [],
+      office_payments: [],
+      returns: [],
+    },
+  });
+
+  const ordRow = res.ordersAudit[0] as Record<string, unknown>;
+  assert.equal(ordRow.erpRecordId, 'inv-uuid-1');
+  assert.equal(ordRow.erpCreatedBy, 'سارة محاسبة');
+  assert.equal(ordRow.botSender, 'مندوب 1');
+
+  const trfRow = res.transfersAudit[0] as Record<string, unknown>;
+  assert.equal(trfRow.erpRecordId, 'col-uuid-1');
+  assert.equal(trfRow.erpCreatedBy, 'كريم حسابات');
+  assert.equal(trfRow.botSender, 'أحمد مندوب');
+  const attachedRcp = trfRow.receiptAudit as { id?: string; referenceNumber?: string; visionAmount?: number } | null;
+  assert.ok(attachedRcp);
+  assert.equal(attachedRcp.id, 'RCP-TEST-1');
+  assert.equal(attachedRcp.referenceNumber, 'REF998877');
+  assert.equal(attachedRcp.visionAmount, 5000);
+
+  assert.equal(res.arbitrationScorecard.totalDiscrepancies, 2);
+});
+
+test('Phase 2: computeArbitrationScorecard calculates accuracy percentages and per-staff error breakdown accurately', () => {
+  const decisions: ArbitrationDecisionRecord[] = [
+    {
+      id: 'ARB-1',
+      decidedAt: '2026-12-08T10:00:00Z',
+      decidedBy: 'المدير',
+      decidedBySource: 'erp',
+      auditKey: 'trf:1',
+      domain: 'transfer',
+      discrepancyType: 'amount_mismatch',
+      verdict: 'bot_wins',
+      faultSource: 'erp',
+      actionTaken: 'erp_corrected',
+      customerName: 'عميل أ',
+      botId: 'IN-1',
+      erpId: 'col-1',
+      botAmount: 5000,
+      erpAmount: 4500,
+      responsibleStaff: 'كريم حسابات',
+      note: 'الإيصال 5000 والمحاسب أخطأ في الرقم',
+    },
+    {
+      id: 'ARB-2',
+      decidedAt: '2026-12-08T10:05:00Z',
+      decidedBy: 'المدير',
+      decidedBySource: 'erp',
+      auditKey: 'trf:2',
+      domain: 'transfer',
+      discrepancyType: 'channel_mismatch',
+      verdict: 'bot_wins',
+      faultSource: 'erp',
+      actionTaken: 'erp_corrected',
+      customerName: 'عميل ب',
+      botId: 'IN-2',
+      erpId: 'col-2',
+      botAmount: 3000,
+      erpAmount: 3000,
+      responsibleStaff: 'كريم حسابات',
+      note: 'سجلها نقدي بدل فودافون1',
+    },
+    {
+      id: 'ARB-3',
+      decidedAt: '2026-12-08T10:10:00Z',
+      decidedBy: 'المدير',
+      decidedBySource: 'erp',
+      auditKey: 'ord:1',
+      domain: 'order',
+      discrepancyType: 'amount_mismatch',
+      verdict: 'erp_wins',
+      faultSource: 'bot',
+      actionTaken: 'sync_amount',
+      customerName: 'عميل ج',
+      botId: 'ORD-1',
+      erpId: 'INV-1',
+      botAmount: 2000,
+      erpAmount: 2100,
+      responsibleStaff: '',
+      note: 'المندوب نسي إضافة شحن 100',
+    },
+    {
+      id: 'ARB-4',
+      decidedAt: '2026-12-08T10:15:00Z',
+      decidedBy: 'المدير',
+      decidedBySource: 'erp',
+      auditKey: 'ord:2',
+      domain: 'order',
+      discrepancyType: 'amount_mismatch',
+      verdict: 'justified_exception',
+      faultSource: 'none',
+      actionTaken: 'resolve_only',
+      customerName: 'عميل د',
+      botId: 'ORD-2',
+      erpId: 'INV-2',
+      botAmount: 1950,
+      erpAmount: 2000,
+      responsibleStaff: '',
+      note: 'خصم تقريب معتمد',
+    },
+  ];
+
+  const sc = computeArbitrationScorecard(decisions, {
+    orders: { matched: 40, unresolvedIssues: 2 },
+    transfers: { matched: 50, unresolvedIssues: 2 },
+    outflows: { matched: 10, unresolvedIssues: 0 },
+  });
+
+  assert.equal(sc.totalMatched, 100);
+  assert.equal(sc.totalDiscrepancies, 4);
+  assert.equal(sc.totalArbitrated, 4);
+  assert.equal(sc.botWinsCount, 2); // 2 ERP errors
+  assert.equal(sc.erpWinsCount, 1); // 1 Bot error
+  assert.equal(sc.justifiedCount, 1);
+  assert.equal(sc.staffErrorBreakdown.length, 1);
+  assert.equal(sc.staffErrorBreakdown[0].staffName, 'كريم حسابات');
+  assert.equal(sc.staffErrorBreakdown[0].totalErrors, 2);
+  assert.equal(sc.staffErrorBreakdown[0].amountMismatch, 1);
+  assert.equal(sc.staffErrorBreakdown[0].channelMismatch, 1);
+  assert.ok(sc.botAccuracyPct > sc.erpAccuracyPct);
+});
+
 

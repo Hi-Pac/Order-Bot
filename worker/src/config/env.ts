@@ -19,6 +19,7 @@ const EnvSchema = z.object({
   // Existing Elharamain ERP Supabase (100% Read-Only)
   ERP_SUPABASE_URL: z.string().default(process.env.SUPABASE_URL || ''),
   ERP_SUPABASE_SERVICE_ROLE_KEY: z.string().default(process.env.SUPABASE_SERVICE_ROLE_KEY || ''),
+  ERP_SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
 
   // Gemini AI
   GEMINI_API_KEY: z.string().default(''),
