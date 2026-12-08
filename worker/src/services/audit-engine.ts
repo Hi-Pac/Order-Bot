@@ -853,6 +853,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
   // 3. NEW: OUTFLOWS & WALLET OUT AUDIT (Line-by-Line vs ERP wallet_ledger OUT)
   // ============================================================================
   const botWalletOutRows = input.outflows
+    .filter((o) => !/\[ملغي\]/.test(o.notes || ''))
     .map((o) => ({ ...o, ymd: toCairoYMD(o.message_ts || o.created_at) }))
     .filter((o) => o.ymd >= from && o.ymd <= to && isOfficeWalletOutflow(o));
 
@@ -1022,6 +1023,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
   let botOfficeOut = 0;
   let botFactoryWalletOut = 0;
   for (const o of input.outflows) {
+    if (/\[ملغي\]/.test(o.notes || '')) continue;
     const amt = Number(o.amount) || 0;
     const ymd = toCairoYMD(o.message_ts || o.created_at);
     const tp = (o.type || '').toLowerCase();

@@ -26,6 +26,8 @@ export interface OrderRecord {
   collection_amount: number;
   raw_part1: string;
   raw_part2: string;
+  part1_msg_id?: string | null;
+  part2_msg_id?: string | null;
   is_complete: boolean;
   needs_review: boolean;
   ai_parsed: boolean;

@@ -18,6 +18,30 @@ import {
   ErpReturn,
 } from '../types/models';
 
+async function fetchAllOrderedRows<T>(
+  table: string,
+  orderCol = 'message_ts',
+  pageSize = 1000,
+  maxPages = 25
+): Promise<T[]> {
+  const sb = getBotSupabase();
+  const all: T[] = [];
+  for (let page = 0; page < maxPages; page++) {
+    const from = page * pageSize;
+    const to = from + pageSize - 1;
+    const { data, error } = await sb
+      .from(table)
+      .select('*')
+      .order(orderCol, { ascending: false })
+      .range(from, to);
+    if (error) throw error;
+    const chunk = (data || []) as T[];
+    all.push(...chunk);
+    if (chunk.length < pageSize) break;
+  }
+  return all;
+}
+
 export const db = {
   // ---------------- GROUPS ----------------
   async getGroups() {
@@ -119,13 +143,7 @@ export const db = {
 
   // ---------------- ORDERS ----------------
   async getOrders(): Promise<BotOrder[]> {
-    const { data, error } = await getBotSupabase()
-      .from('bot_orders')
-      .select('*')
-      .order('message_ts', { ascending: false })
-      .limit(2000);
-    if (error) throw error;
-    return (data || []) as BotOrder[];
+    return fetchAllOrderedRows<BotOrder>('bot_orders', 'message_ts');
   },
 
   async findOrderByMessageId(msgId: string): Promise<BotOrder | null> {
@@ -349,13 +367,7 @@ export const db = {
 
   // ---------------- TRANSFERS ----------------
   async getTransfers(): Promise<BotTransfer[]> {
-    const { data, error } = await getBotSupabase()
-      .from('bot_transfers')
-      .select('*')
-      .order('message_ts', { ascending: false })
-      .limit(2000);
-    if (error) throw error;
-    return (data || []) as BotTransfer[];
+    return fetchAllOrderedRows<BotTransfer>('bot_transfers', 'message_ts');
   },
 
   async findTransferByMessageId(msgId: string): Promise<BotTransfer | null> {
@@ -512,13 +524,7 @@ export const db = {
 
   // ---------------- OUTFLOWS ----------------
   async getOutflows(): Promise<BotOutflow[]> {
-    const { data, error } = await getBotSupabase()
-      .from('bot_outflows')
-      .select('*')
-      .order('message_ts', { ascending: false })
-      .limit(2000);
-    if (error) throw error;
-    return (data || []) as BotOutflow[];
+    return fetchAllOrderedRows<BotOutflow>('bot_outflows', 'message_ts');
   },
 
   async findOutflowByMessageId(msgId: string): Promise<BotOutflow | null> {
@@ -659,9 +665,10 @@ export const db = {
   async saveReceiptAudit(audit: Partial<BotReceiptAudit>): Promise<BotReceiptAudit> {
     const sb = getBotSupabase();
     const id = audit.id || `RCP-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const cleanMsgId = String(audit.whatsapp_msg_id || '').trim() || null;
     const row = {
       id,
-      whatsapp_msg_id: audit.whatsapp_msg_id || null,
+      whatsapp_msg_id: cleanMsgId,
       linked_record_id: audit.linked_record_id || '',
       linked_record_type: audit.linked_record_type || '',
       date: audit.date || formatCairoDate(new Date()),
@@ -678,13 +685,39 @@ export const db = {
       resolved_note: audit.resolved_note || '',
     };
 
-    const conflictCol = row.whatsapp_msg_id ? 'whatsapp_msg_id' : 'id';
+    // Check existing row by whatsapp_msg_id first because uq_bot_receipt_audits_msg_id is a
+    // partial unique index and PostgREST ON CONFLICT (whatsapp_msg_id) fails with Postgres 42P10.
+    if (cleanMsgId) {
+      const existing = await this.findReceiptAuditByMsgId(cleanMsgId);
+      if (existing) {
+        const updated = await this.updateReceiptAudit(existing.id, {
+          ...row,
+          id: existing.id,
+        });
+        if (updated) return updated;
+      }
+    }
+
     const { data, error } = await sb
       .from('bot_receipt_audits')
-      .upsert(row, { onConflict: conflictCol })
+      .upsert(row, { onConflict: 'id' })
       .select('*')
       .single();
-    if (error) throw error;
+
+    if (error) {
+      // Handle rare concurrent insert race on uq_bot_receipt_audits_msg_id (23505)
+      if (cleanMsgId && (error as { code?: string }).code === '23505') {
+        const raced = await this.findReceiptAuditByMsgId(cleanMsgId);
+        if (raced) {
+          const updated = await this.updateReceiptAudit(raced.id, {
+            ...row,
+            id: raced.id,
+          });
+          if (updated) return updated;
+        }
+      }
+      throw error;
+    }
     return data as BotReceiptAudit;
   },
 

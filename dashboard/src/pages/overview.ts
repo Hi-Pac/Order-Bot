@@ -54,6 +54,7 @@ export function computeOfficeWalletLive(
 
   let outTotal = 0;
   for (const o of outflows) {
+    if (/\[ملغي\]/.test(o.notes || '')) continue;
     const ymd = toCairoYmd(o.message_ts);
     if (ymd && ymd < openingDateYmd) continue;
     const amt = Number(o.amount) || 0;
@@ -156,7 +157,7 @@ export function renderOverviewTab(container: HTMLElement, data: OverviewInputs):
   const todayYmd = toCairoYmd(new Date());
   const todayOrders = data.orders.filter((o) => o.status !== 'ملغي' && toCairoYmd(o.message_ts) === todayYmd);
   const todayTransfers = data.transfers.filter((t) => toCairoYmd(t.message_ts) === todayYmd);
-  const todayOutflows = data.outflows.filter((o) => toCairoYmd(o.message_ts) === todayYmd);
+  const todayOutflows = data.outflows.filter((o) => !/\[ملغي\]/.test(o.notes || '') && toCairoYmd(o.message_ts) === todayYmd);
 
   const todayOrdersAmt = todayOrders.reduce((s, o) => s + (Number(o.collection_amount) || 0), 0);
   const todayTransfersAmt = todayTransfers.reduce((s, t) => s + (Number(t.amount) || 0), 0);

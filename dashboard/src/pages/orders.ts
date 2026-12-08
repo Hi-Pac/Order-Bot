@@ -380,6 +380,18 @@ export function renderOrdersTab(container: HTMLElement): void {
     btn.addEventListener('click', async () => {
       const id = btn.dataset.orderDelete!;
       if (!confirm(`هل تريد حذف الطلبية ${id} نهائياً؟`)) return;
+      const target = state.all.find((o) => o.id === id);
+      const msgIds = [target?.part1_msg_id, target?.part2_msg_id]
+        .map((m) => String(m || '').trim())
+        .filter(Boolean);
+      if (msgIds.length) {
+        await getSupabase()
+          .from('bot_deleted_msg_ids')
+          .upsert(
+            msgIds.map((msg_id) => ({ msg_id })),
+            { onConflict: 'msg_id' }
+          );
+      }
       const { error } = await getSupabase().from('bot_orders').delete().eq('id', id);
       if (error) showToast('فشل الحذف', 'error');
       else showToast('تم حذف الطلبية', 'success');
