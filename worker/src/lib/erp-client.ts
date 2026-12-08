@@ -67,6 +67,80 @@ async function erpReadOnlyGetAll<T>(baseQuery: string, pageSize = 1000, maxPages
   return all;
 }
 
+export interface VerifiedErpUser {
+  id: string;
+  email: string;
+  name: string;
+  role: string;
+  status: string;
+  canArbitrate: boolean;
+}
+
+const erpTokenCache = new Map<string, { user: VerifiedErpUser; expiresAt: number }>();
+
+/**
+ * Verifies an Elharamain ERP Supabase Auth Bearer JWT against ERP Auth + public.users + role_permissions.
+ * Allows seamless, zero-double-login access from the ERP Arbitration Console while enforcing strict RBAC.
+ */
+export async function verifyErpUserToken(token: string): Promise<VerifiedErpUser | null> {
+  if (!isErpConfigured() || !token) return null;
+
+  const cacheKey = token.slice(-32);
+  const cached = erpTokenCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.user;
+  }
+
+  try {
+    const baseUrl = env.ERP_SUPABASE_URL.replace(/\/+$/, '');
+    const authRes = await fetch(`${baseUrl}/auth/v1/user`, {
+      method: 'GET',
+      headers: {
+        apikey: env.ERP_SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+    });
+    if (!authRes.ok) return null;
+    const authUser = (await authRes.json()) as { id?: string; email?: string };
+    const email = String(authUser?.email || '').trim().toLowerCase();
+    if (!email) return null;
+
+    const users = await erpReadOnlyGet<
+      Array<{ id?: string; email?: string; name?: string; role?: string; status?: string }>
+    >(`users?select=id,email,name,role,status&email=eq.${encodeURIComponent(email)}&limit=1`);
+    const u = users?.[0];
+    if (!u || u.status !== 'active') return null;
+
+    const role = String(u.role || '').trim().toLowerCase();
+    let canArbitrate = role === 'admin' || role === 'manager';
+
+    // Also allow custom roles explicitly granted view permission on auditArbitration or settings
+    if (!canArbitrate && role) {
+      const perms = await erpReadOnlyGet<Array<{ page?: string; can_view?: boolean }>>(
+        `role_permissions?select=page,can_view&role_name=eq.${encodeURIComponent(role)}&page=in.(auditArbitration,settings)&can_view=is.true&limit=2`
+      ).catch(() => []);
+      if (perms && perms.length > 0) canArbitrate = true;
+    }
+
+    const verified: VerifiedErpUser = {
+      id: String(u.id || authUser.id || email),
+      email,
+      name: String(u.name || email),
+      role,
+      status: String(u.status || 'active'),
+      canArbitrate,
+    };
+
+    // Keep cache bounded & fresh (60s TTL)
+    if (erpTokenCache.size > 200) erpTokenCache.clear();
+    erpTokenCache.set(cacheKey, { user: verified, expiresAt: Date.now() + 60_000 });
+    return verified;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Reconstructs the official Elharamain ERP running wallet balance from
  * app_settings.data.openingWalletBalance + chronological wallet_ledger movements
@@ -152,7 +226,7 @@ export async function syncFromERP(): Promise<{
     ),
     erpReadOnlyGetAll<Record<string, unknown>>('products?select=*&order=id.asc'),
     erpReadOnlyGetAll<ErpInvoice>(
-      'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,gross_amount,discount_amount,net_amount,delivery_status,status&deleted_at=is.null&date=gte.2026-10-01&order=date.desc,id.desc'
+      'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,created_by,gross_amount,discount_amount,net_amount,delivery_status,status&deleted_at=is.null&date=gte.2026-10-01&order=date.desc,id.desc'
     ),
     erpReadOnlyGetAll<ErpSyncCache['collections'][number]>(
       'collections?select=id,date,customer_id,customer_name,invoice_serial,amount,method,employee,notes&date=gte.2026-10-01&order=date.desc,id.desc'

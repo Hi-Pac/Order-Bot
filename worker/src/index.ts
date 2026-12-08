@@ -77,8 +77,9 @@ app.listen(env.PORT, () => {
       .then((r) => logger.info({ counts: r.counts }, 'Initial Read-Only ERP sync complete'))
       .catch((err) => logger.warn({ err }, 'Initial ERP sync warning'));
 
+    const syncMs = env.ERP_SYNC_INTERVAL_MINUTES * 60 * 1000;
     setInterval(() => {
       void syncFromERP().catch((err) => logger.warn({ err }, 'Scheduled ERP sync warning'));
-    }, 15 * 60 * 1000);
+    }, syncMs);
   }
 });

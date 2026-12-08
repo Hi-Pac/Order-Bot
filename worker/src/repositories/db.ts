@@ -9,6 +9,7 @@ import {
   normalizeArabicName,
 } from '../parsers/normalize';
 import {
+  ArbitrationDecisionRecord,
   AuditResolutionEntry,
   BotOrder,
   BotOutflow,
@@ -847,6 +848,55 @@ export const db = {
         },
         { onConflict: 'period_ym' }
       );
+  },
+
+  async getReceiptAudits(limit = 500): Promise<BotReceiptAudit[]> {
+    const { data, error } = await getBotSupabase()
+      .from('bot_receipt_audits')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error) throw error;
+    return (data || []) as BotReceiptAudit[];
+  },
+
+  async getArbitrationLog(): Promise<ArbitrationDecisionRecord[]> {
+    const row = await this.getMonthlyOpening('__audit_arbitration_log__');
+    const payload = (row?.balances || {}) as { items?: ArbitrationDecisionRecord[] };
+    return Array.isArray(payload.items) ? payload.items : [];
+  },
+
+  async appendArbitrationDecision(decision: ArbitrationDecisionRecord): Promise<ArbitrationDecisionRecord[]> {
+    const current = await this.getArbitrationLog();
+    const next = [decision, ...current].slice(0, 2000);
+    await getBotSupabase()
+      .from('bot_monthly_openings')
+      .upsert(
+        {
+          period_ym: '__audit_arbitration_log__',
+          locked_at: new Date().toISOString(),
+          balances: { items: next },
+        },
+        { onConflict: 'period_ym' }
+      );
+    return next;
+  },
+
+  async deleteArbitrationDecision(id: string): Promise<{ removed: ArbitrationDecisionRecord | null; items: ArbitrationDecisionRecord[] }> {
+    const current = await this.getArbitrationLog();
+    const removed = current.find((d) => d.id === id) || null;
+    const next = current.filter((d) => d.id !== id);
+    await getBotSupabase()
+      .from('bot_monthly_openings')
+      .upsert(
+        {
+          period_ym: '__audit_arbitration_log__',
+          locked_at: new Date().toISOString(),
+          balances: { items: next },
+        },
+        { onConflict: 'period_ym' }
+      );
+    return { removed, items: next };
   },
 
   // ---------------- MONTHLY OPENINGS ----------------

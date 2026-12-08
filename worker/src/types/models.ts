@@ -182,6 +182,7 @@ export interface ErpInvoice {
   customer_id?: string | null;
   customer_name?: string | null;
   sales_rep?: string | null;
+  created_by?: string | null;
   gross_amount?: number | null;
   discount_amount?: number | null;
   net_amount?: number | null;
@@ -244,6 +245,53 @@ export interface AuditResolutionEntry {
   key: string;
   note: string;
   resolvedAt: string;
+}
+
+export type ArbitrationVerdict = 'erp_wins' | 'bot_wins' | 'justified_exception';
+export type ArbitrationDomain = 'order' | 'transfer' | 'outflow';
+export type ArbitrationFaultSource = 'erp' | 'bot' | 'none';
+
+export interface ArbitrationDecisionRecord {
+  id: string;
+  decidedAt: string;
+  decidedBy: string;
+  decidedBySource: 'erp' | 'bot';
+  auditKey: string;
+  domain: ArbitrationDomain;
+  discrepancyType: string;
+  verdict: ArbitrationVerdict;
+  faultSource: ArbitrationFaultSource;
+  actionTaken: string;
+  customerName: string;
+  botId: string;
+  erpId: string;
+  botAmount: number | null;
+  erpAmount: number | null;
+  responsibleStaff: string;
+  note: string;
+}
+
+export interface StaffErrorMetric {
+  staffName: string;
+  totalErrors: number;
+  missingInErp: number;
+  missingInBot: number;
+  amountMismatch: number;
+  channelMismatch: number;
+  other: number;
+}
+
+export interface ArbitrationScorecard {
+  totalMatched: number;
+  totalDiscrepancies: number;
+  matchRatePct: number;
+  totalArbitrated: number;
+  erpWinsCount: number;
+  botWinsCount: number;
+  justifiedCount: number;
+  erpAccuracyPct: number;
+  botAccuracyPct: number;
+  staffErrorBreakdown: StaffErrorMetric[];
 }
 
 export interface ErpSyncCache {

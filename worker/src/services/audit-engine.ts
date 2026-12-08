@@ -3,15 +3,18 @@ import { getSettings } from '../lib/supabase';
 import { normalizeArabicName, round2, toCairoYMD } from '../parsers/normalize';
 import { extractCashDepositFromText } from '../parsers/order-parser';
 import { db } from '../repositories/db';
+import { computeArbitrationScorecard } from './arbitration';
 import {
   discoverDistributorSuggestions,
   findDistributorForCustomer,
   isDistributorCustomer,
 } from './distributors';
 import {
+  ArbitrationDecisionRecord,
   AuditResolutionEntry,
   BotOrder,
   BotOutflow,
+  BotReceiptAudit,
   BotTransfer,
   CustomerAliasEntry,
   DistributorGroup,
@@ -141,6 +144,8 @@ export interface CrossAuditInput {
   aliases?: Record<string, CustomerAliasEntry>;
   resolutions?: Record<string, AuditResolutionEntry>;
   includeCashCollections?: boolean;
+  receiptAudits?: BotReceiptAudit[];
+  arbitrationLog?: ArbitrationDecisionRecord[];
 }
 
 export function computeCrossAudit(input: CrossAuditInput) {
@@ -151,6 +156,31 @@ export function computeCrossAudit(input: CrossAuditInput) {
   const aliases = input.aliases || {};
   const resolutions = input.resolutions || {};
   const includeCash = Boolean(input.includeCashCollections);
+
+  // Fast receipt audit lookup by linked_record_id or whatsapp_msg_id for side-by-side arbitration cards
+  const receiptByRecordId = new Map<string, BotReceiptAudit>();
+  const receiptByMsgId = new Map<string, BotReceiptAudit>();
+  for (const r of input.receiptAudits || []) {
+    if (r.linked_record_id && !receiptByRecordId.has(r.linked_record_id)) {
+      receiptByRecordId.set(r.linked_record_id, r);
+    }
+    if (r.whatsapp_msg_id && !receiptByMsgId.has(r.whatsapp_msg_id)) {
+      receiptByMsgId.set(r.whatsapp_msg_id, r);
+    }
+  }
+  const findReceiptEvidence = (recordId?: string | null, msgId?: string | null) => {
+    const r = (recordId ? receiptByRecordId.get(recordId) : undefined) || (msgId ? receiptByMsgId.get(msgId) : undefined);
+    if (!r) return null;
+    return {
+      id: r.id,
+      storagePath: r.storage_path || '',
+      referenceNumber: r.reference_number || r.vision?.referenceNumber || '',
+      visionAmount: typeof r.vision?.amount === 'number' ? r.vision.amount : null,
+      visionChannel: r.vision?.detectedChannel || r.vision?.detectedMethod || '',
+      auditStatus: r.audit_status || 'pending',
+      issues: r.issues || [],
+    };
+  };
 
   const erpCustomers = input.erpCache.customers || [];
   const erpCustById = new Map(erpCustomers.map((c) => [c.id, c]));
@@ -303,11 +333,17 @@ export function computeCrossAudit(input: CrossAuditInput) {
         botDate: bo.message_date,
         botAmount: botAmt,
         botStatus: bo.status,
+        botSender: bo.sender_name || bo.sender || '',
+        botPhone: bo.phone || '',
+        botItems: bo.items || [],
         botRawText: [bo.raw_part1, bo.raw_part2].filter(Boolean).join('\n---\n'),
+        erpRecordId: best.id,
         erpSerial,
         erpDate: best.date,
         erpAmount: erpAmt,
         erpStatus: erpStatusLabel,
+        erpCreatedBy: best.created_by || best.sales_rep || '',
+        erpSalesRep: best.sales_rep || '',
         diff,
         note: notes.join(' • '),
       },
@@ -440,11 +476,17 @@ export function computeCrossAudit(input: CrossAuditInput) {
           botDate: bo.message_date,
           botAmount: botAmt,
           botStatus: bo.status,
+          botSender: bo.sender_name || bo.sender || '',
+          botPhone: bo.phone || '',
+          botItems: bo.items || [],
           botRawText: [bo.raw_part1, bo.raw_part2].filter(Boolean).join('\n---\n'),
+          erpRecordId: null,
           erpSerial: '-',
           erpDate: '-',
           erpAmount: null,
           erpStatus: '-',
+          erpCreatedBy: '',
+          erpSalesRep: '',
           diff: botAmt,
           note,
         },
@@ -472,11 +514,17 @@ export function computeCrossAudit(input: CrossAuditInput) {
           botDate: '-',
           botAmount: null,
           botStatus: '-',
+          botSender: '',
+          botPhone: '',
+          botItems: [],
           botRawText: '',
+          erpRecordId: inv.id,
           erpSerial,
           erpDate: inv.date,
           erpAmount: round2(Number(inv.net_amount) || 0),
           erpStatus: erpDeliv,
+          erpCreatedBy: inv.created_by || inv.sales_rep || '',
+          erpSalesRep: inv.sales_rep || '',
           diff: -round2(Number(inv.net_amount) || 0),
           note: isDist
             ? 'فاتورة مسجلة باسم الموزع في الـ ERP — قد تخص أحد عملائه ولم تتطابق تلقائياً'
@@ -573,11 +621,15 @@ export function computeCrossAudit(input: CrossAuditInput) {
         botDate: bt.message_date,
         botAmount: botAmt,
         botChannel: bt.recipient || bt.method,
+        botSender: bt.sender_name || bt.sender || '',
         botRawText: bt.raw_text || '',
+        receiptAudit: findReceiptEvidence(bt.id, bt.whatsapp_msg_id),
+        erpRecordId: best.id,
         erpId,
         erpDate: best.date,
         erpAmount: erpAmt,
         erpMethod: best.method || '-',
+        erpCreatedBy: best.employee || '',
         diff,
         note: notes.join(' • '),
       },
@@ -802,11 +854,15 @@ export function computeCrossAudit(input: CrossAuditInput) {
           botDate: bt.message_date,
           botAmount: botAmt,
           botChannel: bt.recipient || bt.method,
+          botSender: bt.sender_name || bt.sender || '',
           botRawText: bt.raw_text || '',
+          receiptAudit: findReceiptEvidence(bt.id, bt.whatsapp_msg_id),
+          erpRecordId: null,
           erpId: '-',
           erpDate: '-',
           erpAmount: null,
           erpMethod: '-',
+          erpCreatedBy: '',
           diff: botAmt,
           note: 'تحويل مسجل بالبوت من الواتساب ولم يُسجل في تحصيلات الـ ERP',
         },
@@ -832,11 +888,15 @@ export function computeCrossAudit(input: CrossAuditInput) {
           botDate: '-',
           botAmount: null,
           botChannel: '-',
+          botSender: '',
           botRawText: '',
+          receiptAudit: null,
+          erpRecordId: col.id,
           erpId,
           erpDate: col.date,
           erpAmount: round2(Number(col.amount) || 0),
           erpMethod: col.method || '-',
+          erpCreatedBy: col.employee || '',
           diff: -round2(Number(col.amount) || 0),
           note:
             col.bucket === 'cash'
@@ -895,7 +955,10 @@ export function computeCrossAudit(input: CrossAuditInput) {
           botDate: p.bo.date,
           botAmount: round2(Number(p.bo.amount) || 0),
           botChannel: p.bo.channel,
+          botSender: p.bo.sender || '',
           botRawText: p.bo.notes || '',
+          receiptAudit: findReceiptEvidence(p.bo.id, p.bo.whatsapp_msg_id),
+          erpRecordId: p.ew.id,
           erpId: p.ew.id.slice(0, 8),
           erpDate: p.ew.date,
           erpAmount: round2(Number(p.ew.amount) || 0),
@@ -934,7 +997,10 @@ export function computeCrossAudit(input: CrossAuditInput) {
             botDate: dayOuts[0].date,
             botAmount: bSum,
             botChannel: dayOuts[0].channel,
+            botSender: dayOuts[0].sender || '',
             botRawText: dayOuts.map((o) => `[${o.id}: ${o.amount}] ${o.notes}`).join('\n'),
+            receiptAudit: findReceiptEvidence(dayOuts[0].id, dayOuts[0].whatsapp_msg_id),
+            erpRecordId: singleErp.id,
             erpId: singleErp.id.slice(0, 8),
             erpDate: singleErp.date,
             erpAmount: round2(Number(singleErp.amount) || 0),
@@ -962,7 +1028,10 @@ export function computeCrossAudit(input: CrossAuditInput) {
           botDate: bo.date,
           botAmount: amt,
           botChannel: bo.channel,
+          botSender: bo.sender || '',
           botRawText: bo.notes || '',
+          receiptAudit: findReceiptEvidence(bo.id, bo.whatsapp_msg_id),
+          erpRecordId: null,
           erpId: '-',
           erpDate: '-',
           erpAmount: null,
@@ -989,7 +1058,10 @@ export function computeCrossAudit(input: CrossAuditInput) {
           botDate: '-',
           botAmount: null,
           botChannel: '-',
+          botSender: '',
           botRawText: '',
+          receiptAudit: null,
+          erpRecordId: ew.id,
           erpId: ew.id.slice(0, 8),
           erpDate: ew.date,
           erpAmount: amt,
@@ -1089,18 +1161,28 @@ export function computeCrossAudit(input: CrossAuditInput) {
     erpInvoices: input.erpCache.recent_invoices || [],
   });
 
+  const ordersCounts = countBy(ordersAuditRows);
+  const transfersCounts = {
+    ...countBy(transfersAuditRows),
+    excludedCashCount,
+    excludedCashTotal,
+  } as Record<string, number>;
+  const outflowsCounts = countBy(outflowsAuditRows);
+  const arbitrationLog = input.arbitrationLog || [];
+  const arbitrationScorecard = computeArbitrationScorecard(arbitrationLog, {
+    orders: ordersCounts,
+    transfers: transfersCounts,
+    outflows: outflowsCounts,
+  });
+
   return {
     range: { from, to },
     includeCashCollections: includeCash,
     erpLastSyncAt: input.erpCache.last_sync_at,
     summary: {
-      orders: countBy(ordersAuditRows),
-      transfers: {
-        ...countBy(transfersAuditRows),
-        excludedCashCount,
-        excludedCashTotal,
-      } as Record<string, number>,
-      outflows: countBy(outflowsAuditRows),
+      orders: ordersCounts,
+      transfers: transfersCounts,
+      outflows: outflowsCounts,
       wallet: {
         openingBalance: round2(input.openingBalance),
         botOfficeIn: round2(botOfficeIn),
@@ -1125,19 +1207,24 @@ export function computeCrossAudit(input: CrossAuditInput) {
     distributorGroups: input.distributorGroups || [],
     aliasesCount: Object.keys(aliases).length,
     resolutionsCount: Object.keys(resolutions).length,
+    arbitrationScorecard,
+    arbitrationLog: arbitrationLog.slice(0, 100),
   };
 }
 
 export async function runCrossAudit(fromYMD = '2026-11-01', toYMD = '', includeCashCollections = false) {
-  const [orders, transfers, outflows, erpCache, settings, aliases, resolutions] = await Promise.all([
-    db.getOrders(),
-    db.getTransfers(),
-    db.getOutflows(),
-    loadErpCache(),
-    getSettings(),
-    db.getAuditAliases(),
-    db.getAuditResolutions(),
-  ]);
+  const [orders, transfers, outflows, erpCache, settings, aliases, resolutions, receiptAudits, arbitrationLog] =
+    await Promise.all([
+      db.getOrders(),
+      db.getTransfers(),
+      db.getOutflows(),
+      loadErpCache(),
+      getSettings(),
+      db.getAuditAliases(),
+      db.getAuditResolutions(),
+      db.getReceiptAudits(500).catch(() => []),
+      db.getArbitrationLog().catch(() => []),
+    ]);
 
   return computeCrossAudit({
     fromYMD,
@@ -1152,6 +1239,8 @@ export async function runCrossAudit(fromYMD = '2026-11-01', toYMD = '', includeC
     aliases,
     resolutions,
     includeCashCollections,
+    receiptAudits,
+    arbitrationLog,
   });
 }
 

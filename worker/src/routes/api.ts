@@ -1,13 +1,18 @@
 import express, { NextFunction, Request, Response } from 'express';
 import xlsx from 'xlsx';
 import { isBotSupabaseConfigured, isErpConfigured, isGeminiConfigured, isTelegramConfigured } from '../config/env';
-import { loadErpCache, syncFromERP } from '../lib/erp-client';
+import { loadErpCache, syncFromERP, verifyErpUserToken } from '../lib/erp-client';
 import { sendAuditSummaryTelegramAlert, sendTelegramAlert } from '../lib/notifier';
 import { backgroundQueue } from '../lib/queue';
 import { getBotSupabase, getSettings, saveSettings } from '../lib/supabase';
 import { formatCairoDate, formatCairoTime, normalizeArabicName } from '../parsers/normalize';
 import { parseExportedChat, parseLegacyTransfer, parseUnifiedTransfer } from '../parsers/transfer-parser';
 import { db } from '../repositories/db';
+import {
+  ArbitrationActor,
+  computeArbitrationScorecard,
+  executeArbitrationDecision,
+} from '../services/arbitration';
 import { applyErpAmountToBotOrder, runCrossAudit, syncOrderStatusesFromAudit } from '../services/audit-engine';
 import { mergeDistributorSubCustomers } from '../services/distributors';
 import {
@@ -25,10 +30,17 @@ import { getMonthlyReconciliation, snapshotMonthlyOpeningFromERP } from '../serv
 import { applyReceiptAuditAmount, runVisionAuditPipeline } from '../services/vision-audit';
 import { whatsappManager } from '../whatsapp/manager';
 
+interface AuthedRequest extends Request {
+  authUser?: ArbitrationActor;
+}
+
 export const apiRouter = express.Router();
 
 /**
- * Verifies the user's Supabase Auth JWT on every protected API endpoint.
+ * Verifies the caller's Supabase Auth JWT on every protected API endpoint.
+ * Accepts:
+ *  1) Dedicated Bot Supabase authenticated users (Order-Bot Dashboard)
+ *  2) Active Elharamain ERP Admin/Manager users (ERP Arbitration Console — zero double-login)
  */
 async function requireSupabaseAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   if (!isBotSupabaseConfigured()) {
@@ -43,11 +55,37 @@ async function requireSupabaseAuth(req: Request, res: Response, next: NextFuncti
   }
   try {
     const { data, error } = await getBotSupabase().auth.getUser(token);
-    if (error || !data?.user) {
-      res.status(401).json({ error: 'جلسة الدخول غير صالحة أو منتهية' });
+    if (!error && data?.user) {
+      (req as AuthedRequest).authUser = {
+        name: String(data.user.user_metadata?.name || data.user.email || 'Bot Admin'),
+        email: String(data.user.email || ''),
+        role: 'admin',
+        source: 'bot',
+      };
+      next();
       return;
     }
-    next();
+
+    // Fallback: verify Elharamain ERP Auth JWT + enforce active Admin/Manager RBAC
+    if (isErpConfigured()) {
+      const erpUser = await verifyErpUserToken(token);
+      if (erpUser) {
+        if (!erpUser.canArbitrate) {
+          res.status(403).json({ error: 'صلاحية الرقابة والتحكيم مخصصة لمدير النظام فقط' });
+          return;
+        }
+        (req as AuthedRequest).authUser = {
+          name: erpUser.name,
+          email: erpUser.email,
+          role: erpUser.role,
+          source: 'erp',
+        };
+        next();
+        return;
+      }
+    }
+
+    res.status(401).json({ error: 'جلسة الدخول غير صالحة أو منتهية' });
   } catch {
     res.status(401).json({ error: 'فشل التحقق من جلسة الدخول' });
   }
@@ -613,6 +651,83 @@ apiRouter.delete('/audit/resolve', async (req, res) => {
     }
     const resolutions = await db.deleteAuditResolution(auditKey);
     res.json({ success: true, count: Object.keys(resolutions).length });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ---------------- DUAL-CONTROL ARBITRATION & SCORECARD ----------------
+apiRouter.post('/audit/arbitrate', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const verdict = body.verdict;
+    const domain = body.domain;
+    if (!['erp_wins', 'bot_wins', 'justified_exception'].includes(verdict)) {
+      res.status(400).json({ success: false, error: 'verdict يجب أن يكون erp_wins أو bot_wins أو justified_exception' });
+      return;
+    }
+    if (!['order', 'transfer', 'outflow'].includes(domain)) {
+      res.status(400).json({ success: false, error: 'domain يجب أن يكون order أو transfer أو outflow' });
+      return;
+    }
+    const actor = (req as AuthedRequest).authUser || {
+      name: 'Admin',
+      email: '',
+      role: 'admin',
+      source: 'bot' as const,
+    };
+    const result = await executeArbitrationDecision(body, actor);
+    const decisions = await db.getArbitrationLog();
+    res.json({
+      ...result,
+      scorecard: computeArbitrationScorecard(decisions),
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.get('/audit/arbitration-log', async (req, res) => {
+  try {
+    const from = String(req.query.from || '').trim();
+    const to = String(req.query.to || '').trim();
+    let decisions = await db.getArbitrationLog();
+    if (from) {
+      decisions = decisions.filter((d) => (d.decidedAt || '').slice(0, 10) >= from);
+    }
+    if (to) {
+      decisions = decisions.filter((d) => (d.decidedAt || '').slice(0, 10) <= to);
+    }
+    res.json({
+      success: true,
+      decisions,
+      scorecard: computeArbitrationScorecard(decisions),
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.delete('/audit/arbitrate/:id', async (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ success: false, error: 'id مطلوب' });
+      return;
+    }
+    const { removed, items } = await db.deleteArbitrationDecision(id);
+    if (!removed) {
+      res.status(404).json({ success: false, error: 'قرار التحكيم غير موجود' });
+      return;
+    }
+    if (removed.auditKey) {
+      await db.deleteAuditResolution(removed.auditKey).catch(() => {});
+    }
+    res.json({
+      success: true,
+      removed,
+      scorecard: computeArbitrationScorecard(items),
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
   }
