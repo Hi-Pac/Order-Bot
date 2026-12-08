@@ -152,11 +152,7 @@ export async function syncFromERP(): Promise<{
     ),
     erpReadOnlyGetAll<Record<string, unknown>>('products?select=*&order=id.asc'),
     erpReadOnlyGetAll<ErpInvoice>(
-      'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,gross_amount,discount_amount,net_amount,delivery_status,status&is_deleted=is.false&date=gte.2026-10-01&order=date.desc,id.desc'
-    ).catch(() =>
-      erpReadOnlyGetAll<ErpInvoice>(
-        'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,gross_amount,discount_amount,net_amount,delivery_status,status&deleted_at=is.null&date=gte.2026-10-01&order=date.desc,id.desc'
-      )
+      'invoices?select=id,serial,date,customer_id,customer_name,sales_rep,gross_amount,discount_amount,net_amount,delivery_status,status&deleted_at=is.null&date=gte.2026-10-01&order=date.desc,id.desc'
     ),
     erpReadOnlyGetAll<ErpSyncCache['collections'][number]>(
       'collections?select=id,date,customer_id,customer_name,invoice_serial,amount,method,employee,notes&date=gte.2026-10-01&order=date.desc,id.desc'
