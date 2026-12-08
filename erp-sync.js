@@ -81,8 +81,7 @@ async function syncFromERP() {
   const [customers, products, recentInvoices, collections, walletLedger, factoryPayments, officePayments] = await Promise.all([
     supabaseReadOnlyGet('customers?select=id,name,phone,address,opening_balance,current_balance&order=name.asc&limit=5000'),
     supabaseReadOnlyGet('products?select=*&limit=5000'),
-    supabaseReadOnlyGet('invoices?select=id,serial,date,customer_id,customer_name,sales_rep,net_amount,delivery_status,status&is_deleted=is.false&order=date.desc&limit=1000')
-      .catch(() => supabaseReadOnlyGet('invoices?select=id,serial,date,customer_id,customer_name,sales_rep,net_amount,delivery_status,status&deleted_at=is.null&order=date.desc&limit=1000')),
+    supabaseReadOnlyGet('invoices?select=id,serial,date,customer_id,customer_name,sales_rep,net_amount,delivery_status,status&deleted_at=is.null&order=date.desc&limit=1000'),
     supabaseReadOnlyGet('collections?select=id,date,customer_id,customer_name,invoice_serial,amount,method,employee,notes&order=date.desc&limit=1000').catch(() => []),
     supabaseReadOnlyGet('wallet_ledger?select=id,date,direction,category,counterparty,invoice_serial,amount,method,balance,notes&order=date.desc&limit=1000').catch(() => []),
     supabaseReadOnlyGet('factory_payments?select=id,date,amount,method,reference,notes&order=date.desc&limit=1000').catch(() => []),
