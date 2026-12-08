@@ -31,11 +31,12 @@ export async function loadOutflowsData(): Promise<void> {
  * 100% Supabase-backed Single Source of Truth for BOTH Outflows and Cash Office!
  */
 export function renderOutflowsTab(container: HTMLElement): void {
-  const totalOutflows = state.outflows.reduce((s, o) => s + (Number(o.amount) || 0), 0);
-  const factoryTotal = state.outflows
+  const activeOutflows = state.outflows.filter((o) => !/\[ملغي\]/.test(o.notes || ''));
+  const totalOutflows = activeOutflows.reduce((s, o) => s + (Number(o.amount) || 0), 0);
+  const factoryTotal = activeOutflows
     .filter((o) => (o.type || '').includes('مصنع') || (o.beneficiary || '').includes('مصنع'))
     .reduce((s, o) => s + (Number(o.amount) || 0), 0);
-  const tipsTotal = state.outflows
+  const tipsTotal = activeOutflows
     .filter((o) => /إكرامية|اكرامية|سائق/.test(o.type || ''))
     .reduce((s, o) => s + (Number(o.amount) || 0), 0);
   const cashOfficeTotal = state.cashOffice.reduce((s, c) => s + (Number(c.amount) || 0), 0);

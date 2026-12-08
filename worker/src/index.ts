@@ -26,11 +26,21 @@ const app = express();
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 
 const allowedOrigins = getAllowedOrigins();
+const BUILTIN_ALLOWED_ORIGINS = new Set([
+  'https://hi-pac.github.io',
+  'https://92-5-19-52.sslip.io',
+]);
 app.use(
   cors({
     origin: (origin, callback) => {
       if (!origin) return callback(null, true);
-      if (allowedOrigins.includes('*') || allowedOrigins.includes(origin) || origin.endsWith('.workers.dev') || origin.endsWith('.pages.dev')) {
+      if (
+        allowedOrigins.includes('*') ||
+        allowedOrigins.includes(origin) ||
+        BUILTIN_ALLOWED_ORIGINS.has(origin) ||
+        origin.endsWith('.workers.dev') ||
+        origin.endsWith('.pages.dev')
+      ) {
         return callback(null, true);
       }
       callback(new Error(`Origin ${origin} not allowed by CORS`));

@@ -261,9 +261,10 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
     if (targetOut) {
       const history = [...(targetOut.edit_history || []), { time: editTimeAr, new: ctx.body }];
       if (quickCmd.type === 'cancel') {
+        const existingNotes = (targetOut.notes || '').trim();
+        const cancelledNotes = existingNotes.startsWith('[ملغي]') ? existingNotes : `[ملغي] ${existingNotes}`.trim();
         await db.updateOutflow(targetOut.id, {
-          notes: `[ملغي] ${targetOut.notes || ''}`.trim(),
-          amount: 0,
+          notes: cancelledNotes,
           is_edited: true,
           edited_at: editTimeAr,
           edit_history: history,
@@ -278,7 +279,7 @@ export async function handleTransferGroupMessage(ctx: TransferMessageContext): P
           senderName: ctx.contactName || ctx.sender,
           groupName: ctx.groupName || 'تحويلات وسط الدلتا',
           actionLabel: '🚫 <b>إلغاء منصرف بواسطة موظف</b>',
-          changes: [`المبلغ: ${Number(targetOut.amount).toLocaleString('en-US')} ← 0 ج.م (ملغي)`],
+          changes: [`الحالة: معتمد ← ملغي`, `المبلغ: ${Number(targetOut.amount).toLocaleString('en-US')} ج.م (تم استبعاده من الرصيد)`],
         });
         return;
       }

@@ -679,3 +679,76 @@ test('Order Pricing Audit verifies ERP catalog + customer discount + deposit ded
   assert.equal(sol3Res.matchedDepositAmount, 1000);
   assert.equal(sol3Res.shouldAlertOwner, false);
 });
+
+test('Cancelled outflows ([ملغي]) are excluded from Audit, Office Wallet, and Factory totals without violating amount > 0', () => {
+  const res = computeCrossAudit({
+    fromYMD: '2026-12-01',
+    toYMD: '2026-12-10',
+    openingBalance: 10000,
+    openingDateYMD: '2026-12-01',
+    distributorGroups: [],
+    orders: [],
+    transfers: [],
+    outflows: [
+      {
+        id: 'OUT-ACTIVE-1',
+        created_at: '2026-12-05T10:00:00+02:00',
+        message_ts: '2026-12-05T10:00:00+02:00',
+        date: '05/12/2026',
+        time: '10:00',
+        type: 'تحويل فودافون كاش للمصنع',
+        beneficiary: 'المصنع',
+        amount: 3000,
+        method: 'فودافون كاش',
+        method_key: 'فودافون1',
+        channel: 'محفظة كاش المكتب (01015013929 / 01010632760)',
+        sender: 'موظف',
+        whatsapp_msg_id: 'msg-out-1',
+        has_receipt: true,
+        notes: '',
+        is_edited: false,
+        edited_at: null,
+        edit_history: [],
+      },
+      {
+        id: 'OUT-CANCELLED-2',
+        created_at: '2026-12-05T11:00:00+02:00',
+        message_ts: '2026-12-05T11:00:00+02:00',
+        date: '05/12/2026',
+        time: '11:00',
+        type: 'تحويل فودافون كاش للمصنع',
+        beneficiary: 'المصنع',
+        amount: 5000,
+        method: 'فودافون كاش',
+        method_key: 'فودافون1',
+        channel: 'محفظة كاش المكتب (01015013929 / 01010632760)',
+        sender: 'موظف',
+        whatsapp_msg_id: 'msg-out-2',
+        has_receipt: true,
+        notes: '[ملغي] تحويل مكرر',
+        is_edited: true,
+        edited_at: '11:05',
+        edit_history: [],
+      },
+    ],
+    erpCache: {
+      last_sync_at: '2026-12-08T12:00:00Z',
+      customers: [],
+      products: [],
+      in_progress_invoices: [],
+      recent_invoices: [],
+      collections: [],
+      wallet_ledger: [],
+      factory_payments: [],
+      office_payments: [],
+      returns: [],
+    },
+  });
+
+  assert.equal(res.summary.wallet.botOfficeOut, 3000);
+  assert.equal(res.summary.wallet.botWalletBalance, 7000);
+  assert.equal(res.summary.wallet.botFactoryTotal, 3000);
+  assert.equal(res.outflowsAudit.length, 1);
+  assert.equal((res.outflowsAudit[0] as { botId?: string }).botId, 'OUT-ACTIVE-1');
+});
+
