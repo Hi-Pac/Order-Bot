@@ -17,6 +17,7 @@ import {
   BotTransfer,
   CustomerAliasEntry,
   ErpReturn,
+  SmartAuditRules,
 } from '../types/models';
 
 async function fetchAllOrderedRows<T>(
@@ -897,6 +898,102 @@ export const db = {
         { onConflict: 'period_ym' }
       );
     return { removed, items: next };
+  },
+
+  async getSmartAuditRules(): Promise<SmartAuditRules> {
+    const row = await this.getMonthlyOpening('__audit_smart_rules__');
+    const saved = (row?.balances || {}) as Partial<SmartAuditRules>;
+    const defaultKeywords = [
+      'كتالوج',
+      'كتالوجات',
+      'كارتلة',
+      'كارتله',
+      'كارتلات',
+      'عينة',
+      'عينه',
+      'عينات',
+      'هدية',
+      'هديه',
+      'هدايا',
+      'بروشور',
+      'ستاند',
+      'دعاية',
+      'دعايه',
+      'بدل تالف',
+      'تعويض',
+      'مجانا',
+      'مجاناً',
+      'بدون تحصيل',
+    ];
+    return {
+      amountToleranceEgp:
+        typeof saved.amountToleranceEgp === 'number' && saved.amountToleranceEgp >= 0 && saved.amountToleranceEgp <= 500
+          ? saved.amountToleranceEgp
+          : 10,
+      autoExemptFreeOrders: saved.autoExemptFreeOrders !== false,
+      freeOrderKeywords:
+        Array.isArray(saved.freeOrderKeywords) && saved.freeOrderKeywords.length > 0
+          ? saved.freeOrderKeywords
+          : defaultKeywords,
+      autoMatchDeposits: saved.autoMatchDeposits !== false,
+      depositLookbackDays:
+        typeof saved.depositLookbackDays === 'number' && saved.depositLookbackDays >= 1
+          ? saved.depositLookbackDays
+          : 10,
+      depositLookaheadDays:
+        typeof saved.depositLookaheadDays === 'number' && saved.depositLookaheadDays >= 0
+          ? saved.depositLookaheadDays
+          : 2,
+      ignoreStatusOnlyMismatch: Boolean(saved.ignoreStatusOnlyMismatch),
+      dailyDigestEnabled: saved.dailyDigestEnabled !== false,
+      dailyDigestHourCairo:
+        typeof saved.dailyDigestHourCairo === 'number' && saved.dailyDigestHourCairo >= 0 && saved.dailyDigestHourCairo <= 23
+          ? saved.dailyDigestHourCairo
+          : 18,
+      customRules: Array.isArray(saved.customRules) ? saved.customRules : [],
+    };
+  },
+
+  async saveSmartAuditRules(patch: Partial<SmartAuditRules>): Promise<SmartAuditRules> {
+    const current = await this.getSmartAuditRules();
+    const merged: SmartAuditRules = {
+      ...current,
+      ...patch,
+      freeOrderKeywords: Array.isArray(patch.freeOrderKeywords)
+        ? Array.from(new Set(patch.freeOrderKeywords.map((k) => String(k || '').trim()).filter(Boolean)))
+        : current.freeOrderKeywords,
+      customRules: Array.isArray(patch.customRules) ? patch.customRules : current.customRules,
+    };
+    await getBotSupabase()
+      .from('bot_monthly_openings')
+      .upsert(
+        {
+          period_ym: '__audit_smart_rules__',
+          locked_at: new Date().toISOString(),
+          balances: merged,
+        },
+        { onConflict: 'period_ym' }
+      );
+    return merged;
+  },
+
+  async getLastDailyDigestDate(): Promise<string> {
+    const row = await this.getMonthlyOpening('__daily_digest_last_sent__');
+    const payload = (row?.balances || {}) as { ymd?: string };
+    return String(payload.ymd || '');
+  },
+
+  async setLastDailyDigestDate(ymd: string): Promise<void> {
+    await getBotSupabase()
+      .from('bot_monthly_openings')
+      .upsert(
+        {
+          period_ym: '__daily_digest_last_sent__',
+          locked_at: new Date().toISOString(),
+          balances: { ymd },
+        },
+        { onConflict: 'period_ym' }
+      );
   },
 
   // ---------------- MONTHLY OPENINGS ----------------

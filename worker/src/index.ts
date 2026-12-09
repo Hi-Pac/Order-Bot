@@ -7,6 +7,7 @@ import { logger } from './lib/logger';
 import { sendTelegramAlert } from './lib/notifier';
 import { apiRouter } from './routes/api';
 import { startTelegramCallbackPoller } from './services/hitl-approval';
+import { startDailyExecutiveDigestScheduler } from './services/telegram-executive';
 import { whatsappManager } from './whatsapp/manager';
 
 process.on('uncaughtException', (err) => {
@@ -71,6 +72,7 @@ app.listen(env.PORT, () => {
   startTelegramCallbackPoller(async (groupId, text, quoteMsgId) => {
     await whatsappManager.sendTestMessage(groupId, text, quoteMsgId);
   });
+  startDailyExecutiveDigestScheduler();
 
   if (isErpConfigured()) {
     void syncFromERP()
