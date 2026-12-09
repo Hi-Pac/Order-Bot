@@ -36,6 +36,12 @@ export interface ArbitrateInput {
   responsibleStaff?: string;
   note?: string;
   refreshErpAfter?: boolean;
+  learnRule?: {
+    enabled?: boolean;
+    type?: 'free_keyword' | 'tolerance' | 'customer_exempt' | 'ignore_status_only' | 'auto';
+    keyword?: string;
+    toleranceEgp?: number;
+  };
 }
 
 function round1(n: number): number {
@@ -142,6 +148,7 @@ export async function executeArbitrationDecision(
   success: boolean;
   decision: ArbitrationDecisionRecord;
   actionSummary: string;
+  learnedRuleSummary?: string;
 }> {
   const auditKey = String(input.auditKey || '').trim();
   if (!auditKey) {
@@ -314,9 +321,69 @@ export async function executeArbitrationDecision(
 
   await db.appendArbitrationDecision(decision);
 
+  // Active Learning: if the manager opted to teach the bot this rule permanently, persist it in __audit_smart_rules__
+  let learnedRuleSummary = '';
+  if (input.learnRule?.enabled) {
+    const rules = await db.getSmartAuditRules();
+    const lType = input.learnRule.type || 'auto';
+    const noteStr = String(input.note || '').trim();
+    const kw = String(input.learnRule.keyword || '').trim();
+
+    if (lType === 'free_keyword' || (lType === 'auto' && /كتالوج|كارتل|عين[ةه]|عينات|هدي[ةه]|مجان|بروشور|ستاند|دعاي|تالف|تعويض/i.test(noteStr))) {
+      const targetKw =
+        kw ||
+        (noteStr.match(/(كتالوجات|كتالوج|كارتلات|كارتلة|كارتله|عينات|عينة|عينه|هدايا|هدية|هديه|بروشور|ستاند|دعاية|بدل\s*تالف|تعويض)/i)?.[1] ||
+          noteStr.split(/\s+/)[0] ||
+          '').trim();
+      if (targetKw && targetKw.length >= 2) {
+        const nextKeywords = Array.from(new Set([...rules.freeOrderKeywords, targetKw]));
+        await db.saveSmartAuditRules({ autoExemptFreeOrders: true, freeOrderKeywords: nextKeywords });
+        learnedRuleSummary = `تم تعليم البوت استثناء كلمة "${targetKw}" تلقائياً في الطلبيات المجانية`;
+      }
+    } else if (lType === 'tolerance' || (lType === 'auto' && /فرق|فروق|تقريب|قروش|بسيط/i.test(noteStr))) {
+      const diffAbs =
+        typeof input.botAmount === 'number' && typeof input.erpAmount === 'number'
+          ? Math.ceil(Math.abs(input.botAmount - input.erpAmount))
+          : 10;
+      const nextTol = Math.min(500, Math.max(rules.amountToleranceEgp, Number(input.learnRule.toleranceEgp) || diffAbs || 10));
+      await db.saveSmartAuditRules({ amountToleranceEgp: nextTol });
+      learnedRuleSummary = `تم ضبط سماحية فروق التقريب التلقائية إلى ±${nextTol} ج.م`;
+    } else if (lType === 'ignore_status_only') {
+      await db.saveSmartAuditRules({ ignoreStatusOnlyMismatch: true });
+      learnedRuleSummary = 'تم تفعيل التغاضي عن فروق حالة التسليم طالما المبلغ متطابق';
+    } else if (lType === 'customer_exempt' && input.customerName) {
+      const nextCustom = [
+        ...rules.customRules,
+        {
+          id: `RULE-${Date.now()}`,
+          createdAt: nowIso,
+          ruleType: 'customer_exempt' as const,
+          pattern: input.customerName.trim(),
+          note: noteStr || 'استثناء عميل معتمد من المدير',
+        },
+      ];
+      await db.saveSmartAuditRules({ customRules: nextCustom });
+      learnedRuleSummary = `تم حفظ استثناء تلقائي للعميل "${input.customerName}"`;
+    } else if (noteStr) {
+      const nextCustom = [
+        ...rules.customRules,
+        {
+          id: `RULE-${Date.now()}`,
+          createdAt: nowIso,
+          ruleType: 'note' as const,
+          pattern: (input.customerName || kw || '').trim(),
+          note: noteStr,
+        },
+      ];
+      await db.saveSmartAuditRules({ customRules: nextCustom });
+      learnedRuleSummary = `تم حفظ قاعدة التعلّم: "${noteStr.slice(0, 60)}"`;
+    }
+  }
+
   return {
     success: true,
     decision,
-    actionSummary,
+    actionSummary: learnedRuleSummary ? `${actionSummary} • 🧠 ${learnedRuleSummary}` : actionSummary,
+    learnedRuleSummary,
   };
 }

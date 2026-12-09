@@ -963,4 +963,109 @@ test('Phase 2: computeArbitrationScorecard calculates accuracy percentages and p
   assert.ok(sc.botAccuracyPct > sc.erpAccuracyPct);
 });
 
+test('Phase 4: Auto-exempts free catalogs/samples, reconciles deposits from transfers & ERP collections with ±10 EGP rounding, and honors ignoreStatusOnlyMismatch', () => {
+  const res = computeCrossAudit({
+    fromYMD: '2026-12-01',
+    toYMD: '2026-12-10',
+    openingBalance: 0,
+    openingDateYMD: '2026-12-01',
+    distributorGroups: [],
+    orders: [
+      // 1) Free catalog/sample order with 0 collection -> must be auto-exempted (matched)
+      baseOrder({
+        id: 'ORD-FREE-1',
+        message_ts: '2026-12-09T10:00:00+02:00',
+        customer_name: 'معرض النور',
+        raw_part1: 'عدد 3 كتالوجات وكارتلة الوان مجانا',
+        raw_part2: '',
+        collection_amount: 0,
+      }),
+      // 2) Order with 0.25 EGP rounding diff & status mismatch
+      baseOrder({
+        id: 'ORD-ROUND-2',
+        message_ts: '2026-12-09T11:00:00+02:00',
+        customer_name: 'ياسر السويسي',
+        status: 'قيد التشغيل',
+        collection_amount: 5995,
+      }),
+      // 3) Order short by 1001 EGP (1000 EGP deposit in ERP cash collections + 1 EGP rounding!)
+      baseOrder({
+        id: 'ORD-DEP-3',
+        message_ts: '2026-12-09T12:00:00+02:00',
+        customer_name: 'شركة الدلتا',
+        status: 'تم التسليم',
+        collection_amount: 4994,
+      }),
+    ],
+    transfers: [],
+    outflows: [],
+    smartRules: {
+      amountToleranceEgp: 10,
+      autoExemptFreeOrders: true,
+      freeOrderKeywords: ['كتالوج', 'كتالوجات', 'كارتلة', 'عينة', 'مجانا'],
+      autoMatchDeposits: true,
+      depositLookbackDays: 10,
+      depositLookaheadDays: 2,
+      ignoreStatusOnlyMismatch: true,
+      dailyDigestEnabled: true,
+      dailyDigestHourCairo: 18,
+      customRules: [],
+    },
+    erpCache: {
+      last_sync_at: '2026-12-09T12:00:00Z',
+      customers: [
+        { id: 'c1', name: 'ياسر السويسي' },
+        { id: 'c2', name: 'شركة الدلتا' },
+      ],
+      products: [],
+      in_progress_invoices: [],
+      recent_invoices: [
+        {
+          id: 'inv-round',
+          serial: 'INV-20261209-0001',
+          date: '2026-12-09',
+          customer_id: 'c1',
+          customer_name: 'ياسر السويسي',
+          net_amount: 5994.75,
+          delivery_status: 'delivered',
+          status: 'active',
+        },
+        {
+          id: 'inv-dep',
+          serial: 'INV-20261209-0002',
+          date: '2026-12-09',
+          customer_id: 'c2',
+          customer_name: 'شركة الدلتا',
+          net_amount: 5995,
+          delivery_status: 'delivered',
+          status: 'active',
+        },
+      ],
+      collections: [
+        {
+          id: 'col-dep-1',
+          date: '2026-12-07',
+          customer_id: 'c2',
+          customer_name: 'شركة الدلتا',
+          amount: 1000,
+          method: 'cash',
+          employee: 'خالد',
+        },
+      ],
+      wallet_ledger: [],
+      factory_payments: [],
+      office_payments: [],
+      returns: [],
+    },
+  });
+
+  const byBotId = new Map((res.ordersAudit as Array<Record<string, unknown>>).map((r) => [String(r.botId), r]));
+  assert.equal(byBotId.get('ORD-FREE-1')?.auditStatus, 'matched', 'Free catalog order must be auto-exempted as matched');
+  assert.equal(byBotId.get('ORD-ROUND-2')?.auditStatus, 'matched', '0.25 EGP rounding diff + ignoreStatusOnlyMismatch must be matched');
+  assert.equal(byBotId.get('ORD-DEP-3')?.auditStatus, 'matched', '-1001 EGP gap with 1000 EGP ERP cash deposit + 1 EGP rounding must be matched');
+  assert.ok(String(byBotId.get('ORD-DEP-3')?.note || '').includes('عربون'), 'Deposit match note must explain the deposit source');
+  assert.equal(res.summary.orders.unresolvedIssues || 0, 0, 'Zero unresolved false alarms');
+});
+
+
 

@@ -733,6 +733,35 @@ apiRouter.delete('/audit/arbitrate/:id', async (req, res) => {
   }
 });
 
+apiRouter.get('/audit/smart-rules', async (_req, res) => {
+  try {
+    res.json({ success: true, rules: await db.getSmartAuditRules() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.put('/audit/smart-rules', async (req, res) => {
+  try {
+    const patch = req.body || {};
+    const rules = await db.saveSmartAuditRules(patch);
+    res.json({ success: true, rules });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/audit/send-daily-digest', async (_req, res) => {
+  try {
+    const { buildTodayExecutiveReportHtml } = await import('../services/telegram-executive');
+    const html = await buildTodayExecutiveReportHtml();
+    await sendTelegramAlert(html);
+    res.json({ success: true, message: 'تم إرسال التقرير التنفيذي اليومي على تليجرام ✅' });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 // ---------------- DISTRIBUTORS MANAGEMENT (AUTO-DISCOVERY & MANUAL) ----------------
 apiRouter.get('/distributors', async (_req, res) => {
   try {

@@ -20,9 +20,63 @@ import {
   DistributorGroup,
   ErpReturn,
   ErpSyncCache,
+  SmartAuditRules,
 } from '../types/models';
 
 const AMOUNT_TOLERANCE = 10;
+
+const DEFAULT_AUDIT_SMART_RULES: SmartAuditRules = {
+  amountToleranceEgp: 10,
+  autoExemptFreeOrders: true,
+  freeOrderKeywords: [
+    'كتالوج', 'كتالوجات', 'كارتلة', 'كارتله', 'كارتلات',
+    'عينة', 'عينه', 'عينات', 'هدية', 'هديه', 'هدايا',
+    'بروشور', 'ستاند', 'دعاية', 'دعايه', 'بدل تالف', 'تعويض',
+    'مجانا', 'مجاناً', 'بدون تحصيل',
+  ],
+  autoMatchDeposits: true,
+  depositLookbackDays: 10,
+  depositLookaheadDays: 2,
+  ignoreStatusOnlyMismatch: false,
+  dailyDigestEnabled: true,
+  dailyDigestHourCairo: 18,
+  customRules: [],
+};
+
+export function isFreeSampleOrCatalogOrder(order: BotOrder, rules: SmartAuditRules): string | null {
+  if (!rules.autoExemptFreeOrders) return null;
+  if ((Number(order.collection_amount) || 0) > 0) return null;
+
+  const combined = [
+    order.raw_part1 || '',
+    order.raw_part2 || '',
+    order.customer_name || '',
+    ...(order.items || []).map((i) => `${i.description || ''} ${i.raw || ''}`),
+    ...(order.gifts || []),
+    ...(order.notes || []),
+  ].join(' ');
+  const normCombined = normalizeArabicName(combined);
+  if (!normCombined) return null;
+
+  for (const kw of rules.freeOrderKeywords || []) {
+    const normKw = normalizeArabicName(kw);
+    if (normKw && normKw.length >= 2 && normCombined.includes(normKw)) {
+      return kw;
+    }
+  }
+  for (const cr of rules.customRules || []) {
+    if (cr.ruleType === 'free_keyword' && cr.pattern) {
+      const normP = normalizeArabicName(cr.pattern);
+      if (normP && normCombined.includes(normP)) return cr.pattern;
+    }
+    if (cr.ruleType === 'customer_exempt' && cr.pattern) {
+      const normP = normalizeArabicName(cr.pattern);
+      const normCust = normalizeArabicName(order.customer_name || '');
+      if (normP && normCust && (normCust.includes(normP) || normP.includes(normCust))) return cr.pattern;
+    }
+  }
+  return null;
+}
 
 function daysDiff(ymdA: string, ymdB: string): number {
   if (!ymdA || !ymdB) return 999;
@@ -146,6 +200,7 @@ export interface CrossAuditInput {
   includeCashCollections?: boolean;
   receiptAudits?: BotReceiptAudit[];
   arbitrationLog?: ArbitrationDecisionRecord[];
+  smartRules?: SmartAuditRules;
 }
 
 export function computeCrossAudit(input: CrossAuditInput) {
@@ -156,6 +211,16 @@ export function computeCrossAudit(input: CrossAuditInput) {
   const aliases = input.aliases || {};
   const resolutions = input.resolutions || {};
   const includeCash = Boolean(input.includeCashCollections);
+  const rules: SmartAuditRules = {
+    ...DEFAULT_AUDIT_SMART_RULES,
+    ...(input.smartRules || {}),
+    freeOrderKeywords:
+      input.smartRules?.freeOrderKeywords && input.smartRules.freeOrderKeywords.length > 0
+        ? input.smartRules.freeOrderKeywords
+        : DEFAULT_AUDIT_SMART_RULES.freeOrderKeywords,
+    customRules: input.smartRules?.customRules || [],
+  };
+  const tol = typeof rules.amountToleranceEgp === 'number' && rules.amountToleranceEgp >= 0 ? rules.amountToleranceEgp : AMOUNT_TOLERANCE;
 
   // Fast receipt audit lookup by linked_record_id or whatsapp_msg_id for side-by-side arbitration cards
   const receiptByRecordId = new Map<string, BotReceiptAudit>();
@@ -226,6 +291,90 @@ export function computeCrossAudit(input: CrossAuditInput) {
     return null;
   };
 
+  // Pre-index non-cancelled WhatsApp transfers & ALL ERP collections (incl. cash) for 3-source Deposit Reconciliation
+  const signedDaysDiff = (targetYmd: string, refYmd: string): number => {
+    if (!targetYmd || !refYmd) return 999;
+    const a = new Date(`${targetYmd}T00:00:00Z`).getTime();
+    const b = new Date(`${refYmd}T00:00:00Z`).getTime();
+    return Math.round((a - b) / (24 * 60 * 60 * 1000));
+  };
+
+  const depositTrfByCust = new Map<string, Array<{ amount: number; ymd: string; label: string }>>();
+  for (const t of input.transfers || []) {
+    if (t.status === 'ملغي') continue;
+    const amt = round2(Number(t.amount) || 0);
+    if (amt <= 0) continue;
+    const tYmd = toCairoYMD(t.message_ts || t.created_at);
+    const tMeta = resolveCustomer(t.customer_name || '');
+    const arr = depositTrfByCust.get(tMeta.key) || [];
+    arr.push({ amount: amt, ymd: tYmd, label: `تحويل واتساب ${t.id} بتاريخ ${tYmd}` });
+    depositTrfByCust.set(tMeta.key, arr);
+  }
+
+  const depositColByCust = new Map<string, Array<{ amount: number; ymd: string; label: string }>>();
+  for (const c of input.erpCache.collections || []) {
+    const amt = round2(Number(c.amount) || 0);
+    if (amt <= 0) continue;
+    const cYmd = toCairoYMD(c.date);
+    const cMeta = resolveCustomer(c.customer_name || '', '', c.customer_id);
+    const arr = depositColByCust.get(cMeta.key) || [];
+    arr.push({ amount: amt, ymd: cYmd, label: `تحصيل ERP (${c.method || 'نقدي'}) بتاريخ ${cYmd}` });
+    depositColByCust.set(cMeta.key, arr);
+  }
+
+  const findOrderDepositMatch = (
+    bo: { raw_part1: string; raw_part2: string; ymd: string; cMeta: { key: string }; collection_amount: number },
+    erpAmt: number
+  ): { amount: number; sourceLabel: string } | null => {
+    if (!rules.autoMatchDeposits || erpAmt <= 0) return null;
+    const botAmt = round2(Number(bo.collection_amount) || 0);
+    const shortfall = round2(erpAmt - botAmt);
+    if (shortfall <= tol) return null;
+
+    // Source 1: Inline deposit written directly inside the WhatsApp order text
+    const inlineCashDeposit = extractCashDepositFromText(`${bo.raw_part1 || ''}\n${bo.raw_part2 || ''}`);
+    if (inlineCashDeposit > 0 && Math.abs(botAmt + inlineCashDeposit - erpAmt) <= tol) {
+      return { amount: inlineCashDeposit, sourceLabel: 'عربون نقدي مذكور بنص الطلبية' };
+    }
+
+    const minDelta = -(rules.depositLookbackDays ?? 10);
+    const maxDelta = rules.depositLookaheadDays ?? 2;
+
+    const matchFromPool = (pool: Array<{ amount: number; ymd: string; label: string }> | undefined) => {
+      if (!pool || !pool.length) return null;
+      const nearby = pool.filter((p) => {
+        const delta = signedDaysDiff(p.ymd, bo.ymd);
+        return delta >= minDelta && delta <= maxDelta;
+      });
+      // Single deposit match (within ±tol)
+      for (const p of nearby) {
+        if (Math.abs(botAmt + p.amount - erpAmt) <= tol) {
+          return { amount: p.amount, sourceLabel: p.label };
+        }
+      }
+      // Pair of deposits match (within ±tol)
+      for (let i = 0; i < nearby.length; i++) {
+        for (let j = i + 1; j < nearby.length; j++) {
+          const sum = round2(nearby[i].amount + nearby[j].amount);
+          if (Math.abs(botAmt + sum - erpAmt) <= tol) {
+            return { amount: sum, sourceLabel: `${nearby[i].label} + ${nearby[j].label}` };
+          }
+        }
+      }
+      return null;
+    };
+
+    // Source 2: Nearby WhatsApp transfers for same customer
+    const waHit = matchFromPool(depositTrfByCust.get(bo.cMeta.key));
+    if (waHit) return waHit;
+
+    // Source 3: Nearby ERP collections (cash / vodafone / bank / instapay) for same customer
+    const erpHit = matchFromPool(depositColByCust.get(bo.cMeta.key));
+    if (erpHit) return erpHit;
+
+    return null;
+  };
+
   const attachResolution = (row: Record<string, unknown>, auditKey: string) => {
     const res = resolutions[auditKey];
     return {
@@ -269,20 +418,19 @@ export function computeCrossAudit(input: CrossAuditInput) {
     opts: { viaDistributor?: string | null; suggested?: boolean } = {}
   ) => {
     const botAmt = round2(Number(bo.collection_amount) || 0);
-    const inlineCashDeposit = extractCashDepositFromText(`${bo.raw_part1 || ''}\n${bo.raw_part2 || ''}`);
     const botStatus = bo.status === 'قيد التشغيل' ? 'in_progress' : 'delivered';
     const erpAmt = round2(Number(best.net_amount) || 0);
     const erpDeliv = (best.delivery_status || 'delivered') === 'in_progress' ? 'in_progress' : 'delivered';
     const erpStatusLabel = erpDeliv === 'in_progress' ? 'قيد التشغيل' : 'تم التسليم';
-    const effectiveBotAmt = inlineCashDeposit > 0 && Math.abs(botAmt + inlineCashDeposit - erpAmt) <= AMOUNT_TOLERANCE + 5
-      ? round2(botAmt + inlineCashDeposit)
-      : botAmt;
+
+    const depositMatch = !opts.suggested ? findOrderDepositMatch(bo, erpAmt) : null;
+    const effectiveBotAmt = depositMatch ? round2(botAmt + depositMatch.amount) : botAmt;
     const diff = round2(effectiveBotAmt - erpAmt);
 
     let auditStatus = 'matched';
     const notes: string[] = [];
-    if (inlineCashDeposit > 0 && effectiveBotAmt !== botAmt) {
-      notes.push(`شامل عربون نقدي بالمكتب (${inlineCashDeposit.toLocaleString('en-US')} ج.م)`);
+    if (depositMatch) {
+      notes.push(`شامل عربون (${depositMatch.amount.toLocaleString('en-US')} ج.م — ${depositMatch.sourceLabel})`);
     }
 
     if (opts.suggested) {
@@ -290,10 +438,10 @@ export function computeCrossAudit(input: CrossAuditInput) {
       notes.push(
         `تطابق محتمل بالمبلغ والتاريخ (اسم البوت: "${bo.customer_name}" ↔ اسم ERP: "${best.cMeta.name}") — يمكنك حفظه كاسم مستعار`
       );
-    } else if (botAmt === 0 && erpAmt > 0) {
+    } else if (botAmt === 0 && erpAmt > 0 && !depositMatch) {
       auditStatus = 'missing_bot_amount';
       notes.push(`مبلغ التحصيل غير مسجل بالبوت (Part 2 ناقص) بينما الفاتورة بالـ ERP = ${erpAmt} ج.م`);
-    } else if (Math.abs(diff) > AMOUNT_TOLERANCE) {
+    } else if (Math.abs(diff) > tol) {
       auditStatus = 'amount_mismatch';
       const relRet = findRelatedReturn(bo.cMeta.key, bo.ymd);
       if (relRet && Math.abs(Math.abs(diff) - (Number(relRet.amount) || 0)) <= 20) {
@@ -305,11 +453,13 @@ export function computeCrossAudit(input: CrossAuditInput) {
       } else {
         notes.push(`فرق مبلغ بمقدار ${diff} ج.م بين تحصيل البوت وصافي فاتورة الـ ERP`);
       }
-    } else if (botStatus !== erpDeliv) {
+    } else if (botStatus !== erpDeliv && !rules.ignoreStatusOnlyMismatch) {
       auditStatus = 'status_mismatch';
-      notes.push(`المبلغ متطابق ولكن الحالة مختلفة (البوت: ${bo.status} / الـ ERP: ${erpStatusLabel})`);
+      notes.push(
+        `المبلغ متطابق${diff !== 0 ? ` (فرق تقريب ${diff} ج.م ضمن السماح ±${tol} ج.م)` : ''} ولكن الحالة مختلفة (البوت: ${bo.status} / الـ ERP: ${erpStatusLabel})`
+      );
     } else {
-      notes.push(diff !== 0 ? `متطابق (فرق تقريب بسيط ${diff} ج.م)` : 'متطابق');
+      notes.push(diff !== 0 ? `متطابق (فرق تقريب بسيط ${diff} ج.م ضمن السماح ±${tol} ج.م)` : 'متطابق');
     }
 
     if (best.ymd > bo.ymd) notes.push(`إدخال اليوم التالي بالـ ERP (${best.ymd})`);
@@ -351,18 +501,23 @@ export function computeCrossAudit(input: CrossAuditInput) {
     );
   };
 
-  // PASS 1: Exact/Tolerance Same-Customer Matches FIRST (prevents greedy stealing!)
+  // PASS 1: Exact/Tolerance Same-Customer Matches FIRST (including deposit-adjusted matches!)
   const exactOrderPairs: Array<{ bo: (typeof botOrders)[number]; inv: (typeof erpInvoicesPool)[number]; dDay: number; dAmt: number }> = [];
   for (const bo of botOrders) {
     const botAmt = Number(bo.collection_amount) || 0;
-    if (botAmt <= 0) continue;
     for (const inv of erpInvoicesPool) {
       if (inv.cMeta.key !== bo.cMeta.key) continue;
       const dDay = daysDiff(bo.ymd, inv.ymd);
       if (dDay > 3) continue;
-      const dAmt = Math.abs((Number(inv.net_amount) || 0) - botAmt);
-      if (dAmt <= AMOUNT_TOLERANCE) {
+      const invAmt = Number(inv.net_amount) || 0;
+      const dAmt = Math.abs(invAmt - botAmt);
+      if (botAmt > 0 && dAmt <= tol) {
         exactOrderPairs.push({ bo, inv, dDay, dAmt });
+      } else {
+        const dep = findOrderDepositMatch(bo, invAmt);
+        if (dep) {
+          exactOrderPairs.push({ bo, inv, dDay, dAmt: Math.abs(invAmt - (botAmt + dep.amount)) });
+        }
       }
     }
   }
@@ -390,7 +545,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
           !usedErpInvIds.has(inv.id) &&
           isDistributorCustomer(inv.cMeta.name, distInfo.distributor) &&
           daysDiff(bo.ymd, inv.ymd) <= 3 &&
-          Math.abs((Number(inv.net_amount) || 0) - botAmt) <= AMOUNT_TOLERANCE
+          Math.abs((Number(inv.net_amount) || 0) - botAmt) <= tol
       )
       .sort((a, b) => daysDiff(bo.ymd, a.ymd) - daysDiff(bo.ymd, b.ymd));
 
@@ -424,7 +579,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
     ordersAuditRows.push(buildOrderRow(pair.bo, pair.inv));
   }
 
-  // PASS 4: Cross-Name Suggested Matches (Same Day ±1 & Exact Amount ±10 across different names!)
+  // PASS 4: Cross-Name Suggested Matches (Same Day ±1 & Exact Amount ±tol across different names!)
   const suggestedOrderPairs: Array<{ bo: (typeof botOrders)[number]; inv: (typeof erpInvoicesPool)[number]; dDay: number; dAmt: number }> = [];
   for (const bo of botOrders) {
     if (usedBotOrderIds.has(bo.id)) continue;
@@ -435,7 +590,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
       const dDay = daysDiff(bo.ymd, inv.ymd);
       if (dDay > 1) continue;
       const dAmt = Math.abs((Number(inv.net_amount) || 0) - botAmt);
-      if (dAmt <= AMOUNT_TOLERANCE) {
+      if (dAmt <= tol) {
         suggestedOrderPairs.push({ bo, inv, dDay, dAmt });
       }
     }
@@ -456,12 +611,19 @@ export function computeCrossAudit(input: CrossAuditInput) {
       findDistributorForCustomer(bo.cMeta.name, input.distributorGroups) ||
       findDistributorForCustomer(bo.customer_name, input.distributorGroups);
 
-    const auditStatus = bo.looksCancelled ? 'cancelled_unmarked' : 'missing_in_erp';
+    const freeKeywordHit = isFreeSampleOrCatalogOrder(bo, rules);
+    const auditStatus = bo.looksCancelled
+      ? 'cancelled_unmarked'
+      : freeKeywordHit
+        ? 'matched'
+        : 'missing_in_erp';
     const note = bo.looksCancelled
       ? 'الطلبية مكتوب بها "لاغي" ولم تُغيّر حالتها إلى "ملغي" في البوت — يمكنك إلغاؤها بضغطة زر'
-      : distInfo
-        ? `طلبية موجودة على الواتساب (تابع للموزع ${distInfo.distributor}) ولم يُعثر على فاتورة مطابقة بالـ ERP`
-        : 'طلبية موجودة على الواتساب ولم تُسجل كفاتورة في الـ ERP';
+      : freeKeywordHit
+        ? `معفى تلقائياً: طلبية مجانية (${freeKeywordHit}) بدون تحصيل — لا تتطلب فاتورة ERP`
+        : distInfo
+          ? `طلبية موجودة على الواتساب (تابع للموزع ${distInfo.distributor}) ولم يُعثر على فاتورة مطابقة بالـ ERP`
+          : 'طلبية موجودة على الواتساب ولم تُسجل كفاتورة في الـ ERP';
 
     ordersAuditRows.push(
       attachResolution(
@@ -582,7 +744,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
     const botAmt = round2(Number(bt.amount) || 0);
     const erpAmt = round2(Number(best.amount) || 0);
     const diff = round2(botAmt - erpAmt);
-    const amtMatched = Math.abs(diff) <= AMOUNT_TOLERANCE;
+    const amtMatched = Math.abs(diff) <= tol;
     const channelConflict = isChannelConflict(bt.bucket, best.bucket);
 
     let auditStatus = 'matched';
@@ -646,7 +808,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
       const dDay = daysDiff(bt.ymd, col.ymd);
       if (dDay > 3) continue;
       const dAmt = Math.abs((Number(col.amount) || 0) - botAmt);
-      if (dAmt <= AMOUNT_TOLERANCE) {
+      if (dAmt <= tol) {
         const chPen = isChannelConflict(bt.bucket, col.bucket) ? 1 : 0;
         exactTrfPairs.push({ bt, col, chPen, dDay, dAmt });
       }
@@ -696,7 +858,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
 
       const botSum = round2(activeBots.reduce((s, b) => s + (Number(b.amount) || 0), 0));
       // Case 2a: Multiple bot transfers equal ONE ERP collection
-      const singleHit = nearbyCols.find((c) => Math.abs((Number(c.amount) || 0) - botSum) <= AMOUNT_TOLERANCE);
+      const singleHit = nearbyCols.find((c) => Math.abs((Number(c.amount) || 0) - botSum) <= tol);
       if (singleHit && activeBots.length >= 2) {
         activeBots.forEach((b) => usedBotTrfIds.add(b.id));
         usedColIds.add(singleHit.id);
@@ -730,7 +892,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
 
       // Case 2b: Multiple bot transfers equal sum of multiple ERP collections on same window (e.g. 18000+2000 == 17420+2580)
       const colSum = round2(nearbyCols.reduce((s, c) => s + (Number(c.amount) || 0), 0));
-      if ((activeBots.length >= 2 || nearbyCols.length >= 2) && Math.abs(botSum - colSum) <= AMOUNT_TOLERANCE) {
+      if ((activeBots.length >= 2 || nearbyCols.length >= 2) && Math.abs(botSum - colSum) <= tol) {
         activeBots.forEach((b) => usedBotTrfIds.add(b.id));
         nearbyCols.forEach((c) => usedColIds.add(c.id));
         const diff = round2(botSum - colSum);
@@ -777,7 +939,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
           !usedColIds.has(col.id) &&
           isDistributorCustomer(col.cMeta.name, distInfo.distributor) &&
           daysDiff(bt.ymd, col.ymd) <= 3 &&
-          Math.abs((Number(col.amount) || 0) - botAmt) <= AMOUNT_TOLERANCE
+          Math.abs((Number(col.amount) || 0) - botAmt) <= tol
       )
       .sort((a, b) => daysDiff(bt.ymd, a.ymd) - daysDiff(bt.ymd, b.ymd));
 
@@ -801,7 +963,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
       const dDay = daysDiff(bt.ymd, col.ymd);
       if (dDay > 1) continue;
       const dAmt = Math.abs((Number(col.amount) || 0) - botAmt);
-      if (dAmt <= AMOUNT_TOLERANCE) {
+      if (dAmt <= tol) {
         suggestedTrfPairs.push({ bt, col, dDay, dAmt });
       }
     }
@@ -934,7 +1096,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
       const dDay = daysDiff(bo.ymd, ew.ymd);
       if (dDay > 2) continue;
       const dAmt = Math.abs((Number(ew.amount) || 0) - bAmt);
-      if (dAmt <= AMOUNT_TOLERANCE) {
+      if (dAmt <= tol) {
         exactOutPairs.push({ bo, ew, dDay, dAmt });
       }
     }
@@ -983,7 +1145,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
     const nearbyErp = erpWalletOutRows.filter((e) => !usedErpOutIds.has(e.id) && daysDiff(ymd, e.ymd) <= 1);
     if (!nearbyErp.length) continue;
     const bSum = round2(dayOuts.reduce((s, o) => s + (Number(o.amount) || 0), 0));
-    const singleErp = nearbyErp.find((e) => Math.abs((Number(e.amount) || 0) - bSum) <= AMOUNT_TOLERANCE);
+    const singleErp = nearbyErp.find((e) => Math.abs((Number(e.amount) || 0) - bSum) <= tol);
     if (singleErp && dayOuts.length >= 2) {
       dayOuts.forEach((o) => usedBotOutIds.add(o.id));
       usedErpOutIds.add(singleErp.id);
@@ -1209,11 +1371,12 @@ export function computeCrossAudit(input: CrossAuditInput) {
     resolutionsCount: Object.keys(resolutions).length,
     arbitrationScorecard,
     arbitrationLog: arbitrationLog.slice(0, 100),
+    smartRules: rules,
   };
 }
 
 export async function runCrossAudit(fromYMD = '2026-11-01', toYMD = '', includeCashCollections = false) {
-  const [orders, transfers, outflows, erpCache, settings, aliases, resolutions, receiptAudits, arbitrationLog] =
+  const [orders, transfers, outflows, erpCache, settings, aliases, resolutions, receiptAudits, arbitrationLog, smartRules] =
     await Promise.all([
       db.getOrders(),
       db.getTransfers(),
@@ -1224,6 +1387,7 @@ export async function runCrossAudit(fromYMD = '2026-11-01', toYMD = '', includeC
       db.getAuditResolutions(),
       db.getReceiptAudits(500).catch(() => []),
       db.getArbitrationLog().catch(() => []),
+      db.getSmartAuditRules().catch(() => DEFAULT_AUDIT_SMART_RULES),
     ]);
 
   return computeCrossAudit({
@@ -1241,6 +1405,7 @@ export async function runCrossAudit(fromYMD = '2026-11-01', toYMD = '', includeC
     includeCashCollections,
     receiptAudits,
     arbitrationLog,
+    smartRules,
   });
 }
 

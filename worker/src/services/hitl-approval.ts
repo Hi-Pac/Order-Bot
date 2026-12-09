@@ -678,6 +678,23 @@ export function startTelegramCallbackPoller(sendWaFn: SendWaGroupFn): void {
             let matchedApprovalId = '';
             const replyToId = incomingPost.reply_to_message?.message_id;
             const pendingMap = await getHitlPendingMap();
+            if (text.startsWith('/')) {
+              try {
+                const { handleTelegramExecutiveCommand } = await import('./telegram-executive');
+                const replyHtml = await handleTelegramExecutiveCommand(text, chatIdStr);
+                if (replyHtml) {
+                  await telegramApi('sendMessage', {
+                    chat_id: chatIdStr,
+                    text: replyHtml,
+                    parse_mode: 'HTML',
+                    disable_web_page_preview: true,
+                  });
+                  continue;
+                }
+              } catch (err) {
+                logger.warn({ err, text }, 'Telegram executive command failed');
+              }
+            }
             if (replyToId) {
               const foundByReply = Object.values(pendingMap).find(
                 (p) => p.status === 'pending' && p.telegramMessageId === replyToId

@@ -294,6 +294,28 @@ export interface ArbitrationScorecard {
   staffErrorBreakdown: StaffErrorMetric[];
 }
 
+export interface SmartAuditCustomRule {
+  id: string;
+  createdAt: string;
+  ruleType: 'free_keyword' | 'customer_tolerance' | 'customer_exempt' | 'note';
+  pattern: string;
+  toleranceEgp?: number;
+  note: string;
+}
+
+export interface SmartAuditRules {
+  amountToleranceEgp: number;
+  autoExemptFreeOrders: boolean;
+  freeOrderKeywords: string[];
+  autoMatchDeposits: boolean;
+  depositLookbackDays: number;
+  depositLookaheadDays: number;
+  ignoreStatusOnlyMismatch: boolean;
+  dailyDigestEnabled: boolean;
+  dailyDigestHourCairo: number;
+  customRules: SmartAuditCustomRule[];
+}
+
 export interface ErpSyncCache {
   last_sync_at: string | null;
   customers: ErpCustomer[];
