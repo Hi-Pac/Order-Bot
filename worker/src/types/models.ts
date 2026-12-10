@@ -247,6 +247,13 @@ export interface AuditResolutionEntry {
   resolvedAt: string;
 }
 
+export interface AuditDismissedEntry {
+  key: string;
+  note: string;
+  dismissedAt: string;
+  dismissedBy: string;
+}
+
 export type ArbitrationVerdict = 'erp_wins' | 'bot_wins' | 'justified_exception';
 export type ArbitrationDomain = 'order' | 'transfer' | 'outflow';
 export type ArbitrationFaultSource = 'erp' | 'bot' | 'none';
@@ -289,6 +296,7 @@ export interface ArbitrationScorecard {
   erpWinsCount: number;
   botWinsCount: number;
   justifiedCount: number;
+  dismissedCount?: number;
   erpAccuracyPct: number;
   botAccuracyPct: number;
   staffErrorBreakdown: StaffErrorMetric[];
@@ -297,7 +305,7 @@ export interface ArbitrationScorecard {
 export interface SmartAuditCustomRule {
   id: string;
   createdAt: string;
-  ruleType: 'free_keyword' | 'customer_tolerance' | 'customer_exempt' | 'note';
+  ruleType: 'free_keyword' | 'customer_tolerance' | 'customer_exempt' | 'ignore_counterparty' | 'note';
   pattern: string;
   toleranceEgp?: number;
   note: string;
@@ -311,6 +319,7 @@ export interface SmartAuditRules {
   depositLookbackDays: number;
   depositLookaheadDays: number;
   ignoreStatusOnlyMismatch: boolean;
+  ignoredCounterparties?: string[];
   dailyDigestEnabled: boolean;
   dailyDigestHourCairo: number;
   customRules: SmartAuditCustomRule[];

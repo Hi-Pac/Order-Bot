@@ -315,16 +315,31 @@ export async function syncFromERP(): Promise<{
   };
 }
 
-function cleanCustomerForMatch(raw: string): string {
-  const cleaned = String(raw || '')
+export function cleanCustomerForMatch(raw: string): string {
+  const stripped = String(raw || '')
+    .trim()
     .replace(/(?:لاغي|ملغي|ملغى|لاغى)/gi, ' ')
     .replace(/[0-9٠-٩]+/g, ' ')
-    .replace(/^(?:ا|أ|إ|م|أستاذ|استاذ|المهندس|مهندس|الحاج|حاج|معرض|محل|شركة|شركه|الاستاذ|الأستاذ)\s*[/\\.\-:]?\s*/gi, '')
+    // Single-letter titles (ا/، أ/، م/، د/، ك/) MUST have an explicit separator or space — never strip the first letter of محمد or احمد!
+    .replace(
+      /^(?:(?:ا|أ|إ|آ|م|د|ك)\s*[/\\.\-:]\s*|(?:ا|أ|إ|آ|م|د|ك)\s+(?=\S)|(?:أستاذ|استاذ|الاستاذ|الأستاذ|المهندس|مهندس|الحاج|الحاجه|الحاجة|حاج|السيد|معرض|محل|شركة|شركه)\s*[/\\.\-:\s]\s*)+/gi,
+      ''
+    )
     .replace(/[^\u0600-\u06FFa-zA-Z\s]/g, ' ');
-  return normalizeArabicName(cleaned);
+  return normalizeArabicName(stripped)
+    // Collapse Arabic compound prefixes so "خالد عبد الله" == "خالد عبدالله" and "ابو العز" == "ابوالعز"
+    .replace(/(^|\s)عبد\s+(?=[\u0621-\u064A]{2,})/g, '$1عبد')
+    .replace(/(^|\s)ابو\s+(?=[\u0621-\u064A]{2,})/g, '$1ابو')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 const GENERIC_FIRST_NAMES = new Set(['محمد', 'احمد', 'محمود', 'علي', 'حسن', 'حسين', 'خالد', 'طارق', 'ياسر', 'علاء', 'سيد', 'ابراهيم', 'مصطفي', 'عمرو', 'عمر', 'ايمن', 'هاني', 'وليد', 'شريف', 'سمير', 'تامر', 'كريم', 'عبد', 'ابو', 'تبع']);
+
+function isSingleGenericName(norm: string): boolean {
+  const tokens = norm.split(/\s+/).filter((t) => t.length >= 2);
+  return tokens.length === 1 && GENERIC_FIRST_NAMES.has(tokens[0]);
+}
 
 export function findMatchingCustomer(
   customers: ErpCustomer[],
@@ -345,15 +360,29 @@ export function findMatchingCustomer(
   const target = cleanCustomerForMatch(name) || rawNorm;
 
   // 1. Learned Alias check first (highest priority after exact phone!)
-  if (aliases && (aliases[rawNorm] || aliases[target])) {
-    const alias = aliases[rawNorm] || aliases[target];
-    if (alias.erpId) {
-      const byId = customers.find((c) => c.id === alias.erpId);
-      if (byId) return byId;
+  if (aliases) {
+    let alias = aliases[rawNorm] || aliases[target];
+    if (!alias && target) {
+      for (const [k, v] of Object.entries(aliases)) {
+        const ck = cleanCustomerForMatch(k);
+        if (ck && ck === target) {
+          alias = v;
+          break;
+        }
+      }
     }
-    const aliasNorm = normalizeArabicName(alias.erpName);
-    const byAliasName = customers.find((c) => normalizeArabicName(c.name) === aliasNorm);
-    if (byAliasName) return byAliasName;
+    if (alias) {
+      if (alias.erpId) {
+        const byId = customers.find((c) => c.id === alias.erpId);
+        if (byId) return byId;
+      }
+      const aliasClean = cleanCustomerForMatch(alias.erpName);
+      const aliasNorm = normalizeArabicName(alias.erpName);
+      const byAliasName = customers.find(
+        (c) => cleanCustomerForMatch(c.name) === aliasClean || normalizeArabicName(c.name) === aliasNorm
+      );
+      if (byAliasName) return byAliasName;
+    }
   }
 
   if (!target || target.length < 3) return null;
@@ -361,17 +390,19 @@ export function findMatchingCustomer(
   // 2. Exact normalized match
   const exact = customers.find((c) => {
     const cn = cleanCustomerForMatch(c.name) || normalizeArabicName(c.name);
-    return cn === target || normalizeArabicName(c.name) === rawNorm;
+    return cn === target || (rawNorm && normalizeArabicName(c.name) === rawNorm);
   });
   if (exact) return exact;
 
-  // 3. Substring match (avoid matching single generic names like "محمد" against "محمد حسن")
+  // 3. Substring match (avoid matching single generic names like "محمد" or "خالد" on EITHER side!)
   const targetTokens = target.split(/\s+/).filter((t) => t.length >= 2);
-  const isSingleGeneric = targetTokens.length === 1 && GENERIC_FIRST_NAMES.has(targetTokens[0]);
-  if (!isSingleGeneric) {
+  const isTargetSingleGeneric = isSingleGenericName(target);
+  if (!isTargetSingleGeneric) {
     const sub = customers.find((c) => {
       const cn = cleanCustomerForMatch(c.name) || normalizeArabicName(c.name);
-      return Boolean(cn && (cn.includes(target) || target.includes(cn)));
+      if (!cn || cn.length < 3) return false;
+      if (isSingleGenericName(cn)) return false;
+      return cn.includes(target) || target.includes(cn);
     });
     if (sub) return sub;
   }

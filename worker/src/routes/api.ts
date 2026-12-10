@@ -12,6 +12,7 @@ import {
   ArbitrationActor,
   computeArbitrationScorecard,
   executeArbitrationDecision,
+  teachBotFromManagerInput,
 } from '../services/arbitration';
 import { applyErpAmountToBotOrder, runCrossAudit, syncOrderStatusesFromAudit } from '../services/audit-engine';
 import { mergeDistributorSubCustomers } from '../services/distributors';
@@ -627,6 +628,34 @@ apiRouter.delete('/audit/aliases', async (req, res) => {
   }
 });
 
+apiRouter.post('/audit/aliases/bulk', async (req, res) => {
+  try {
+    const pairs = Array.isArray(req.body?.pairs) ? req.body.pairs : [];
+    const nowIso = new Date().toISOString();
+    const entries: Array<{ key: string; entry: { erpId: string | null; erpName: string; rawBotName: string; createdAt: string } }> = [];
+    for (const p of pairs) {
+      const botName = String(p?.botName || '').trim();
+      const erpName = String(p?.erpName || '').trim();
+      const erpId = p?.erpId ? String(p.erpId) : null;
+      const norm = normalizeArabicName(botName);
+      if (norm && erpName) {
+        entries.push({
+          key: norm,
+          entry: { erpId, erpName, rawBotName: botName, createdAt: nowIso },
+        });
+      }
+    }
+    if (!entries.length) {
+      res.status(400).json({ success: false, error: 'لا توجد أزواج صالحة للربط' });
+      return;
+    }
+    const aliases = await db.saveAuditAliasesBulk(entries);
+    res.json({ success: true, savedCount: entries.length, aliases });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 apiRouter.post('/audit/resolve', async (req, res) => {
   try {
     const auditKey = String(req.body?.auditKey || '').trim();
@@ -653,6 +682,71 @@ apiRouter.delete('/audit/resolve', async (req, res) => {
     res.json({ success: true, count: Object.keys(resolutions).length });
   } catch (err) {
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ---------------- NEUTRAL 1-CLICK IGNORE / DISMISS (ZERO FAULT ON ERP OR BOT) ----------------
+apiRouter.post('/audit/dismiss', async (req, res) => {
+  try {
+    const auditKey = String(req.body?.auditKey || '').trim();
+    const note = String(req.body?.note || '').trim();
+    if (!auditKey) {
+      res.status(400).json({ success: false, error: 'auditKey مطلوب' });
+      return;
+    }
+    const actor = (req as AuthedRequest).authUser;
+    const dismissed = await db.saveAuditDismissed(auditKey, note, actor?.name || actor?.email || 'Admin');
+    res.json({ success: true, count: Object.keys(dismissed).length });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/audit/dismiss-bulk', async (req, res) => {
+  try {
+    const auditKeys = Array.isArray(req.body?.auditKeys)
+      ? (req.body.auditKeys as unknown[]).map((k) => String(k || '').trim()).filter(Boolean)
+      : [];
+    const note = String(req.body?.note || '').trim();
+    if (!auditKeys.length) {
+      res.status(400).json({ success: false, error: 'يرجى تحديد عنصر واحد على الأقل للتجاهل' });
+      return;
+    }
+    const actor = (req as AuthedRequest).authUser;
+    const dismissed = await db.saveAuditDismissedBulk(auditKeys, note, actor?.name || actor?.email || 'Admin');
+    res.json({ success: true, dismissedCount: auditKeys.length, totalDismissed: Object.keys(dismissed).length });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.delete('/audit/dismiss', async (req, res) => {
+  try {
+    const auditKey = String(req.body?.auditKey || req.query.auditKey || '').trim();
+    if (!auditKey) {
+      res.status(400).json({ success: false, error: 'auditKey مطلوب' });
+      return;
+    }
+    const dismissed = await db.deleteAuditDismissed(auditKey);
+    res.json({ success: true, count: Object.keys(dismissed).length });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ---------------- REAL ACTIVE LEARNING (TEACH BOT WITHOUT BLAMING ERP OR BOT) ----------------
+apiRouter.post('/audit/teach', async (req, res) => {
+  try {
+    const actor = (req as AuthedRequest).authUser || {
+      name: 'Admin',
+      email: '',
+      role: 'admin',
+      source: 'bot' as const,
+    };
+    const result = await teachBotFromManagerInput(req.body || {}, actor);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
   }
 });
 
@@ -837,7 +931,7 @@ apiRouter.post('/audit/export-excel', async (req, res) => {
     const report = await runCrossAudit(from, to, includeCash);
 
     const filterRows = (arr: Array<Record<string, unknown>>) =>
-      onlyIssues ? arr.filter((r) => r.auditStatus !== 'matched' && !r.isResolved) : arr;
+      onlyIssues ? arr.filter((r) => r.auditStatus !== 'matched' && !r.isResolved && !r.isDismissed) : arr;
 
     const wb = xlsx.utils.book_new();
     const ordSheet = xlsx.utils.json_to_sheet(

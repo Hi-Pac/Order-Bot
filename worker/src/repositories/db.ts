@@ -10,6 +10,7 @@ import {
 } from '../parsers/normalize';
 import {
   ArbitrationDecisionRecord,
+  AuditDismissedEntry,
   AuditResolutionEntry,
   BotOrder,
   BotOutflow,
@@ -766,7 +767,7 @@ export const db = {
     return (data as BotOutflow) || null;
   },
 
-  // ---------------- AUDIT METADATA (ALIASES, RESOLUTIONS, ERP RETURNS CACHE) ----------------
+  // ---------------- AUDIT METADATA (ALIASES, RESOLUTIONS, DISMISSED, ERP RETURNS CACHE) ----------------
   async getAuditAliases(): Promise<Record<string, CustomerAliasEntry>> {
     const row = await this.getMonthlyOpening('__audit_customer_aliases__');
     return (row?.balances || {}) as Record<string, CustomerAliasEntry>;
@@ -778,6 +779,24 @@ export const db = {
   ): Promise<Record<string, CustomerAliasEntry>> {
     const current = await this.getAuditAliases();
     current[botNameNorm] = entry;
+    await getBotSupabase()
+      .from('bot_monthly_openings')
+      .upsert(
+        { period_ym: '__audit_customer_aliases__', locked_at: new Date().toISOString(), balances: current },
+        { onConflict: 'period_ym' }
+      );
+    return current;
+  },
+
+  async saveAuditAliasesBulk(
+    entries: Array<{ key: string; entry: CustomerAliasEntry }>
+  ): Promise<Record<string, CustomerAliasEntry>> {
+    const current = await this.getAuditAliases();
+    for (const item of entries) {
+      if (item.key && item.entry?.erpName) {
+        current[item.key] = item.entry;
+      }
+    }
     await getBotSupabase()
       .from('bot_monthly_openings')
       .upsert(
@@ -826,6 +845,57 @@ export const db = {
       .from('bot_monthly_openings')
       .upsert(
         { period_ym: '__audit_resolved_items__', locked_at: new Date().toISOString(), balances: current },
+        { onConflict: 'period_ym' }
+      );
+    return current;
+  },
+
+  async getAuditDismissed(): Promise<Record<string, AuditDismissedEntry>> {
+    const row = await this.getMonthlyOpening('__audit_dismissed_items__');
+    return (row?.balances || {}) as Record<string, AuditDismissedEntry>;
+  },
+
+  async saveAuditDismissed(
+    auditKey: string,
+    note = '',
+    dismissedBy = 'Admin'
+  ): Promise<Record<string, AuditDismissedEntry>> {
+    return this.saveAuditDismissedBulk([auditKey], note, dismissedBy);
+  },
+
+  async saveAuditDismissedBulk(
+    auditKeys: string[],
+    note = '',
+    dismissedBy = 'Admin'
+  ): Promise<Record<string, AuditDismissedEntry>> {
+    const current = await this.getAuditDismissed();
+    const nowIso = new Date().toISOString();
+    for (const rawKey of auditKeys || []) {
+      const k = String(rawKey || '').trim();
+      if (!k) continue;
+      current[k] = {
+        key: k,
+        note: String(note || '').trim(),
+        dismissedAt: nowIso,
+        dismissedBy: String(dismissedBy || 'Admin'),
+      };
+    }
+    await getBotSupabase()
+      .from('bot_monthly_openings')
+      .upsert(
+        { period_ym: '__audit_dismissed_items__', locked_at: nowIso, balances: current },
+        { onConflict: 'period_ym' }
+      );
+    return current;
+  },
+
+  async deleteAuditDismissed(auditKey: string): Promise<Record<string, AuditDismissedEntry>> {
+    const current = await this.getAuditDismissed();
+    delete current[auditKey];
+    await getBotSupabase()
+      .from('bot_monthly_openings')
+      .upsert(
+        { period_ym: '__audit_dismissed_items__', locked_at: new Date().toISOString(), balances: current },
         { onConflict: 'period_ym' }
       );
     return current;
@@ -925,6 +995,7 @@ export const db = {
       'مجاناً',
       'بدون تحصيل',
     ];
+    const defaultIgnoredCounterparties = ['المصنع', 'محمد ابو العز', 'محمد عادل'];
     return {
       amountToleranceEgp:
         typeof saved.amountToleranceEgp === 'number' && saved.amountToleranceEgp >= 0 && saved.amountToleranceEgp <= 500
@@ -944,7 +1015,10 @@ export const db = {
         typeof saved.depositLookaheadDays === 'number' && saved.depositLookaheadDays >= 0
           ? saved.depositLookaheadDays
           : 2,
-      ignoreStatusOnlyMismatch: Boolean(saved.ignoreStatusOnlyMismatch),
+      ignoreStatusOnlyMismatch: saved.ignoreStatusOnlyMismatch !== false,
+      ignoredCounterparties: Array.isArray(saved.ignoredCounterparties)
+        ? saved.ignoredCounterparties
+        : defaultIgnoredCounterparties,
       dailyDigestEnabled: saved.dailyDigestEnabled !== false,
       dailyDigestHourCairo:
         typeof saved.dailyDigestHourCairo === 'number' && saved.dailyDigestHourCairo >= 0 && saved.dailyDigestHourCairo <= 23
@@ -962,6 +1036,9 @@ export const db = {
       freeOrderKeywords: Array.isArray(patch.freeOrderKeywords)
         ? Array.from(new Set(patch.freeOrderKeywords.map((k) => String(k || '').trim()).filter(Boolean)))
         : current.freeOrderKeywords,
+      ignoredCounterparties: Array.isArray(patch.ignoredCounterparties)
+        ? Array.from(new Set(patch.ignoredCounterparties.map((k) => String(k || '').trim()).filter(Boolean)))
+        : current.ignoredCounterparties,
       customRules: Array.isArray(patch.customRules) ? patch.customRules : current.customRules,
     };
     await getBotSupabase()

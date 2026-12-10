@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { computeErpWalletRunningBalances } from '../lib/erp-client';
-import { computeArbitrationScorecard } from '../services/arbitration';
-import { computeCrossAudit, isOfficeWalletTransfer } from '../services/audit-engine';
+import { cleanCustomerForMatch, computeErpWalletRunningBalances, findMatchingCustomer } from '../lib/erp-client';
+import { computeArbitrationScorecard, detectLearningPlan } from '../services/arbitration';
+import { computeCrossAudit, isIgnoredInternalCounterparty, isOfficeWalletTransfer } from '../services/audit-engine';
 import {
   discoverDistributorSuggestions,
   findDistributorForCustomer,
@@ -1065,6 +1065,169 @@ test('Phase 4: Auto-exempts free catalogs/samples, reconciles deposits from tran
   assert.equal(byBotId.get('ORD-DEP-3')?.auditStatus, 'matched', '-1001 EGP gap with 1000 EGP ERP cash deposit + 1 EGP rounding must be matched');
   assert.ok(String(byBotId.get('ORD-DEP-3')?.note || '').includes('عربون'), 'Deposit match note must explain the deposit source');
   assert.equal(res.summary.orders.unresolvedIssues || 0, 0, 'Zero unresolved false alarms');
+});
+
+test('Phase 5: Arabic customer matching fixes محمد/احمد prefix bug, عبد الله/عبدالله spacing, and generic 1-word collision', () => {
+  const customers = [
+    { id: 'c-ahmad-baqi', name: 'احمد عبد الباقى', current_balance: 0 },
+    { id: 'c-moh-baqi', name: 'محمد عبد الباقي', current_balance: 0 },
+    { id: 'c-khaled-single', name: 'خالد', current_balance: 0 },
+    { id: 'c-khaled-abd', name: 'خالد عبدالله', current_balance: 0 },
+    { id: 'c-youssef', name: 'يوسف طه', current_balance: 0 },
+  ];
+
+  // Must NEVER strip "م" from "محمد" or "ا" from "احمد"!
+  assert.equal(cleanCustomerForMatch('محمد عبد الباقي'), 'محمد عبدالباقي');
+  assert.equal(cleanCustomerForMatch('احمد عبد الباقى'), 'احمد عبدالباقي');
+  assert.equal(findMatchingCustomer(customers, 'محمد عبد الباقي')?.id, 'c-moh-baqi');
+  assert.equal(findMatchingCustomer(customers, 'احمد عبد الباقي')?.id, 'c-ahmad-baqi');
+
+  // Must match "خالد عبد الله" to "خالد عبدالله" (NOT single generic "خالد"!)
+  assert.equal(findMatchingCustomer(customers, 'خالد عبد الله')?.id, 'c-khaled-abd');
+
+  // Single-letter title WITH slash ("ا/يوسف طه") must strip title cleanly
+  assert.equal(findMatchingCustomer(customers, 'ا/يوسف طه')?.id, 'c-youssef');
+});
+
+test('Phase 5: Symmetric cash filter & internal factory/rep filter preserve real customer حسام ابو العز', () => {
+  const rules = { ignoredCounterparties: ['المصنع', 'محمد ابو العز', 'محمد عادل'], customRules: [] };
+  assert.equal(isIgnoredInternalCounterparty('المصنع', rules), true);
+  assert.equal(isIgnoredInternalCounterparty('ا محمد ابو العز', rules), true);
+  assert.equal(isIgnoredInternalCounterparty('أ/ محمد عادل', rules), true);
+  assert.equal(isIgnoredInternalCounterparty('حسام ابو العز', rules), false);
+
+  const report = computeCrossAudit({
+    fromYMD: '2026-12-01',
+    toYMD: '2026-12-10',
+    includeCashCollections: false,
+    orders: [],
+    transfers: [
+      baseTransfer({
+        id: 'IN-CSH-0812-001',
+        message_ts: '2026-12-08T10:00:00+02:00',
+        customer_name: 'جوزيف سعيد',
+        amount: 650,
+        method: 'نقدي',
+        recipient: 'خزينة المكتب (نقدي)',
+        account_type: 'خزينة',
+      }),
+    ],
+    outflows: [],
+    erpCache: {
+      last_sync_at: '2026-12-10T10:00:00Z',
+      customers: [
+        { id: 'c-factory', name: 'المصنع', current_balance: 0 },
+        { id: 'c-adel', name: 'ا محمد عادل', current_balance: 0 },
+        { id: 'c-hossam', name: 'حسام ابو العز', current_balance: 0 },
+      ],
+      products: [],
+      in_progress_invoices: [],
+      recent_invoices: [],
+      collections: [
+        { id: 'col-f', date: '2026-12-06', customer_id: 'c-factory', customer_name: 'المصنع', amount: 50000, method: 'wallet_factory' },
+        { id: 'col-a', date: '2026-12-06', customer_id: 'c-adel', customer_name: 'ا محمد عادل', amount: 26970, method: 'bank_factory' },
+        { id: 'col-h', date: '2026-12-07', customer_id: 'c-hossam', customer_name: 'حسام ابو العز', amount: 22000, method: 'vodafone' },
+      ],
+      wallet_ledger: [],
+      factory_payments: [],
+      office_payments: [],
+      returns: [],
+    },
+    openingBalance: 10000,
+    distributorGroups: [],
+  });
+
+  assert.equal(report.summary.transfers.excludedBotCashCount, 1);
+  assert.equal(report.summary.transfers.excludedInternalCount, 2);
+  assert.equal(report.transfersAudit.length, 1);
+  assert.equal(report.transfersAudit[0].customerName, 'حسام ابو العز');
+});
+
+test('Phase 5: Neutral 1-click dismiss removes row from unresolvedIssues with ZERO impact on Scorecard accuracy', () => {
+  const report = computeCrossAudit({
+    fromYMD: '2026-12-01',
+    toYMD: '2026-12-10',
+    orders: [
+      baseOrder({ id: 'ORD-DISMISS-1', message_ts: '2026-12-08T10:00:00+02:00', customer_name: 'عميل تجريبي', collection_amount: 500 }),
+    ],
+    transfers: [],
+    outflows: [],
+    erpCache: {
+      last_sync_at: '2026-12-10T10:00:00Z',
+      customers: [],
+      products: [],
+      in_progress_invoices: [],
+      recent_invoices: [],
+      collections: [],
+      wallet_ledger: [],
+      factory_payments: [],
+      office_payments: [],
+      returns: [],
+    },
+    openingBalance: 0,
+    distributorGroups: [],
+    dismissed: {
+      'ord:ORD-DISMISS-1:missing_erp': {
+        key: 'ord:ORD-DISMISS-1:missing_erp',
+        note: '',
+        dismissedAt: '2026-12-10T11:00:00Z',
+        dismissedBy: 'Admin',
+      },
+    },
+    arbitrationLog: [],
+  });
+
+  assert.equal(report.summary.orders.unresolvedIssues || 0, 0);
+  assert.equal(report.summary.orders.dismissed, 1);
+  assert.equal(report.ordersAudit[0].isDismissed, true);
+  assert.equal(report.ordersAudit[0].isResolved, false);
+  assert.equal(report.arbitrationScorecard.totalArbitrated, 0);
+  assert.equal(report.arbitrationScorecard.erpWinsCount, 0);
+  assert.equal(report.arbitrationScorecard.botWinsCount, 0);
+  assert.equal(report.arbitrationScorecard.justifiedCount, 0);
+  assert.equal(report.arbitrationScorecard.dismissedCount, 1);
+});
+
+test('Phase 5: Real Active Learning detectLearningPlan turns Arabic manager answers into executable rules', () => {
+  const p1 = detectLearningPlan({
+    type: 'auto',
+    customerName: 'عماد صديق ↔ احمد عماد',
+    note: 'عماد صديق ↔ احمد عماد\nالاثنين شخص واحد او عميل واحد',
+  });
+  assert.equal(p1.kind, 'alias');
+  assert.equal(p1.botName, 'عماد صديق');
+  assert.equal(p1.erpName, 'احمد عماد');
+
+  const p2 = detectLearningPlan({
+    type: 'auto',
+    botCustomerRaw: 'وليد هندي',
+    note: 'العميل ده تبع الموزع احمد عادل النمر',
+  });
+  assert.equal(p2.kind, 'distributor');
+  assert.equal(p2.distributorName, 'احمد عادل النمر');
+  assert.equal(p2.botName, 'وليد هندي');
+
+  const p3 = detectLearningPlan({
+    type: 'auto',
+    note: 'دي عينات وكتالوجات مجانية للعميل',
+  });
+  assert.equal(p3.kind, 'free_keyword');
+  assert.ok(p3.keyword);
+
+  const p4 = detectLearningPlan({
+    type: 'auto',
+    erpCustomerName: 'ا محمد عادل',
+    note: 'ده تحويل داخلي للمصنع مش عميل',
+  });
+  assert.equal(p4.kind, 'ignore_counterparty');
+  assert.equal(p4.counterpartyName, 'ا محمد عادل');
+
+  const p5 = detectLearningPlan({
+    type: 'auto',
+    note: 'فروق تقريب بسيطة لحد 15 جنيه عادي',
+  });
+  assert.equal(p5.kind, 'tolerance');
+  assert.equal(p5.toleranceEgp, 15);
 });
 
 
