@@ -1,6 +1,8 @@
-import { syncFromERP } from '../lib/erp-client';
+import { cleanCustomerForMatch, loadErpCache, syncFromERP } from '../lib/erp-client';
+import { getSettings, saveSettings } from '../lib/supabase';
 import { formatCairoTime, normalizeArabicName } from '../parsers/normalize';
 import { db } from '../repositories/db';
+import { mergeDistributorSubCustomers } from './distributors';
 import {
   ArbitrationDecisionRecord,
   ArbitrationDomain,
@@ -15,6 +17,44 @@ export interface ArbitrationActor {
   email: string;
   role: string;
   source: 'erp' | 'bot';
+}
+
+export type LearnRuleKind =
+  | 'alias'
+  | 'distributor'
+  | 'free_keyword'
+  | 'tolerance'
+  | 'ignore_counterparty'
+  | 'customer_exempt'
+  | 'ignore_status_only'
+  | 'auto';
+
+export interface TeachBotInput {
+  type?: LearnRuleKind;
+  note?: string;
+  botCustomerRaw?: string;
+  erpCustomerName?: string;
+  erpCustomerId?: string | null;
+  customerName?: string;
+  distributorName?: string;
+  keyword?: string;
+  counterpartyName?: string;
+  toleranceEgp?: number;
+  botAmount?: number | null;
+  erpAmount?: number | null;
+  auditKey?: string;
+  dismissAfter?: boolean;
+}
+
+export interface DetectedLearningPlan {
+  kind: Exclude<LearnRuleKind, 'auto'> | 'note';
+  botName?: string;
+  erpName?: string;
+  distributorName?: string;
+  keyword?: string;
+  counterpartyName?: string;
+  toleranceEgp?: number;
+  summary: string;
 }
 
 export interface ArbitrateInput {
@@ -38,8 +78,10 @@ export interface ArbitrateInput {
   refreshErpAfter?: boolean;
   learnRule?: {
     enabled?: boolean;
-    type?: 'free_keyword' | 'tolerance' | 'customer_exempt' | 'ignore_status_only' | 'auto';
+    type?: LearnRuleKind;
     keyword?: string;
+    distributorName?: string;
+    counterpartyName?: string;
     toleranceEgp?: number;
   };
 }
@@ -321,63 +363,27 @@ export async function executeArbitrationDecision(
 
   await db.appendArbitrationDecision(decision);
 
-  // Active Learning: if the manager opted to teach the bot this rule permanently, persist it in __audit_smart_rules__
+  // Active Learning: convert manager answer into REAL executable rule (Alias, Distributor, Free Keyword, Ignored Counterparty, Tolerance)
   let learnedRuleSummary = '';
   if (input.learnRule?.enabled) {
-    const rules = await db.getSmartAuditRules();
-    const lType = input.learnRule.type || 'auto';
-    const noteStr = String(input.note || '').trim();
-    const kw = String(input.learnRule.keyword || '').trim();
-
-    if (lType === 'free_keyword' || (lType === 'auto' && /كتالوج|كارتل|عين[ةه]|عينات|هدي[ةه]|مجان|بروشور|ستاند|دعاي|تالف|تعويض/i.test(noteStr))) {
-      const targetKw =
-        kw ||
-        (noteStr.match(/(كتالوجات|كتالوج|كارتلات|كارتلة|كارتله|عينات|عينة|عينه|هدايا|هدية|هديه|بروشور|ستاند|دعاية|بدل\s*تالف|تعويض)/i)?.[1] ||
-          noteStr.split(/\s+/)[0] ||
-          '').trim();
-      if (targetKw && targetKw.length >= 2) {
-        const nextKeywords = Array.from(new Set([...rules.freeOrderKeywords, targetKw]));
-        await db.saveSmartAuditRules({ autoExemptFreeOrders: true, freeOrderKeywords: nextKeywords });
-        learnedRuleSummary = `تم تعليم البوت استثناء كلمة "${targetKw}" تلقائياً في الطلبيات المجانية`;
-      }
-    } else if (lType === 'tolerance' || (lType === 'auto' && /فرق|فروق|تقريب|قروش|بسيط/i.test(noteStr))) {
-      const diffAbs =
-        typeof input.botAmount === 'number' && typeof input.erpAmount === 'number'
-          ? Math.ceil(Math.abs(input.botAmount - input.erpAmount))
-          : 10;
-      const nextTol = Math.min(500, Math.max(rules.amountToleranceEgp, Number(input.learnRule.toleranceEgp) || diffAbs || 10));
-      await db.saveSmartAuditRules({ amountToleranceEgp: nextTol });
-      learnedRuleSummary = `تم ضبط سماحية فروق التقريب التلقائية إلى ±${nextTol} ج.م`;
-    } else if (lType === 'ignore_status_only') {
-      await db.saveSmartAuditRules({ ignoreStatusOnlyMismatch: true });
-      learnedRuleSummary = 'تم تفعيل التغاضي عن فروق حالة التسليم طالما المبلغ متطابق';
-    } else if (lType === 'customer_exempt' && input.customerName) {
-      const nextCustom = [
-        ...rules.customRules,
-        {
-          id: `RULE-${Date.now()}`,
-          createdAt: nowIso,
-          ruleType: 'customer_exempt' as const,
-          pattern: input.customerName.trim(),
-          note: noteStr || 'استثناء عميل معتمد من المدير',
-        },
-      ];
-      await db.saveSmartAuditRules({ customRules: nextCustom });
-      learnedRuleSummary = `تم حفظ استثناء تلقائي للعميل "${input.customerName}"`;
-    } else if (noteStr) {
-      const nextCustom = [
-        ...rules.customRules,
-        {
-          id: `RULE-${Date.now()}`,
-          createdAt: nowIso,
-          ruleType: 'note' as const,
-          pattern: (input.customerName || kw || '').trim(),
-          note: noteStr,
-        },
-      ];
-      await db.saveSmartAuditRules({ customRules: nextCustom });
-      learnedRuleSummary = `تم حفظ قاعدة التعلّم: "${noteStr.slice(0, 60)}"`;
-    }
+    const taught = await teachBotFromManagerInput(
+      {
+        type: input.learnRule.type || 'auto',
+        note: input.note,
+        botCustomerRaw: input.botCustomerRaw,
+        erpCustomerName: input.erpCustomerName,
+        erpCustomerId: input.erpCustomerId,
+        customerName: input.customerName,
+        distributorName: input.learnRule.distributorName,
+        keyword: input.learnRule.keyword,
+        counterpartyName: input.learnRule.counterpartyName,
+        toleranceEgp: input.learnRule.toleranceEgp,
+        botAmount: input.botAmount,
+        erpAmount: input.erpAmount,
+      },
+      actor
+    );
+    learnedRuleSummary = taught.summary;
   }
 
   return {
@@ -385,5 +391,250 @@ export async function executeArbitrationDecision(
     decision,
     actionSummary: learnedRuleSummary ? `${actionSummary} • 🧠 ${learnedRuleSummary}` : actionSummary,
     learnedRuleSummary,
+  };
+}
+
+function extractPairFromArrowText(text: string): { left: string; right: string } | null {
+  const firstLine = String(text || '').split(/\r?\n/)[0] || '';
+  const m = firstLine.match(/^\s*(.+?)\s*(?:↔|<->|->|==|=)\s*(.+?)\s*$/);
+  if (!m) return null;
+  const left = m[1].trim();
+  const right = m[2].trim();
+  if (left.length < 2 || right.length < 2) return null;
+  return { left, right };
+}
+
+/**
+ * Pure, deterministic Arabic intent detector that converts manager explanations
+ * into concrete executable learning actions (NOT dead notes!).
+ */
+export function detectLearningPlan(input: TeachBotInput): DetectedLearningPlan {
+  const lType = input.type || 'auto';
+  const noteStr = String(input.note || '').trim();
+  const kw = String(input.keyword || '').trim();
+
+  const arrowPair =
+    extractPairFromArrowText(input.customerName || '') || extractPairFromArrowText(noteStr);
+  const botName = (input.botCustomerRaw || arrowPair?.left || '').trim();
+  const erpName = (input.erpCustomerName || arrowPair?.right || '').trim();
+
+  // 1. Same Customer Alias ("عميل واحد / شخص واحد / نفس العميل")
+  const looksLikeAlias =
+    lType === 'alias' ||
+    (lType === 'auto' &&
+      (/عميل\s*واحد|شخص\s*واحد|نفس\s*العميل|نفس\s*الشخص|اسم\s*واحد|الاثنين\s*واحد|الاتنين\s*واحد|نفس\s*الحساب|ربط\s*الاسم|اسم\s*مستعار/i.test(
+        noteStr
+      ) ||
+        Boolean(arrowPair && /عميل|شخص|نفس|واحد/i.test(noteStr))));
+
+  if (looksLikeAlias && botName && erpName) {
+    return {
+      kind: 'alias',
+      botName,
+      erpName,
+      summary: `تم ربط الاسمين كعميل واحد دائمًا: "${botName}" ↔ "${erpName}"`,
+    };
+  }
+
+  // 2. Distributor sub-customer ("تبع الموزع ...")
+  const looksLikeDistributor =
+    lType === 'distributor' ||
+    (lType === 'auto' && /(?:تبع\s*(?:الموزع|موزع)?|عميل\s*موزع|فواتيره\s*باسم\s*الموزع)/i.test(noteStr));
+
+  if (looksLikeDistributor) {
+    const distFromNote =
+      noteStr.match(/(?:تبع\s*(?:الموزع\s*)?|الموزع\s+|موزع\s+)([^\n\r،,.-]{2,40})/i)?.[1]?.trim() || '';
+    const distributorName = (input.distributorName || distFromNote || erpName || '').trim();
+    const subCustomer = (botName || input.customerName || '').trim();
+    if (distributorName && subCustomer) {
+      return {
+        kind: 'distributor',
+        botName: subCustomer,
+        distributorName,
+        summary: `تم ربط "${subCustomer}" تحت الموزع "${distributorName}" تلقائيًا`,
+      };
+    }
+  }
+
+  // 3. Free order / sample / catalog keyword
+  if (
+    lType === 'free_keyword' ||
+    (lType === 'auto' &&
+      /كتالوج|كارتل|عين[ةه]|عينات|هدي[ةه]|مجان|بروشور|ستاند|دعاي|تالف|تعويض|بدون\s*تحصيل/i.test(noteStr))
+  ) {
+    const targetKw =
+      kw ||
+      (noteStr.match(
+        /(كتالوجات|كتالوج|كارتلات|كارتلة|كارتله|عينات|عينة|عينه|هدايا|هدية|هديه|بروشور|ستاند|دعاية|بدل\s*تالف|تعويض|بدون\s*تحصيل|مجانا)/i
+      )?.[1] ||
+        noteStr.split(/\s+/)[0] ||
+        '').trim();
+    if (targetKw && targetKw.length >= 2) {
+      return {
+        kind: 'free_keyword',
+        keyword: targetKw,
+        summary: `تم تعليم البوت استثناء كلمة "${targetKw}" تلقائيًا في الطلبيات المجانية`,
+      };
+    }
+  }
+
+  // 4. Internal / Factory / Rep Counterparty Exclusion
+  if (
+    lType === 'ignore_counterparty' ||
+    (lType === 'auto' &&
+      /تحويل\s*داخلي|حرك[ةه]\s*داخلي|داخلي|مصنع|مندوب|حساب\s*الشرك|تجاهل\s*(?:الطرف|العميل|الحساب)/i.test(noteStr))
+  ) {
+    const cp = (
+      input.counterpartyName ||
+      erpName ||
+      botName ||
+      (input.customerName && !input.customerName.includes('↔') ? input.customerName : '')
+    ).trim();
+    if (cp && cp.length >= 2) {
+      return {
+        kind: 'ignore_counterparty',
+        counterpartyName: cp,
+        summary: `تم إضافة "${cp}" لقائمة الحركات الداخلية المستبعدة من فروق العملاء`,
+      };
+    }
+  }
+
+  // 5. Rounding / Small Amount Tolerance
+  if (lType === 'tolerance' || (lType === 'auto' && /فرق|فروق|تقريب|قروش|بسيط/i.test(noteStr))) {
+    const numFromNote = noteStr.match(/(\d+(?:\.\d+)?)/)?.[1];
+    const diffAbs =
+      typeof input.botAmount === 'number' && typeof input.erpAmount === 'number'
+        ? Math.ceil(Math.abs(input.botAmount - input.erpAmount))
+        : 10;
+    const targetTol = Math.min(
+      500,
+      Math.max(1, Number(input.toleranceEgp) || (numFromNote ? Number(numFromNote) : 0) || diffAbs || 10)
+    );
+    return {
+      kind: 'tolerance',
+      toleranceEgp: targetTol,
+      summary: `تم ضبط سماحية فروق التقريب التلقائية إلى ±${targetTol} ج.م`,
+    };
+  }
+
+  // 6. Status-only mismatch ignore
+  if (lType === 'ignore_status_only' || (lType === 'auto' && /حال[ةه]\s*التسليم|قيد\s*التشغيل/i.test(noteStr))) {
+    return {
+      kind: 'ignore_status_only',
+      summary: 'تم تفعيل التغاضي عن فروق حالة التسليم طالما المبلغ متطابق',
+    };
+  }
+
+  // 7. Customer exempt
+  if (lType === 'customer_exempt' && (input.customerName || botName || erpName)) {
+    const target = (botName || erpName || input.customerName || '').trim();
+    return {
+      kind: 'customer_exempt',
+      botName: target,
+      summary: `تم حفظ استثناء تلقائي للعميل "${target}"`,
+    };
+  }
+
+  return {
+    kind: 'note',
+    summary: noteStr ? `تم حفظ ملاحظة تعلّم: "${noteStr.slice(0, 60)}"` : '',
+  };
+}
+
+/**
+ * Executes a real persistent Active Learning rule without blaming either ERP or Bot.
+ */
+export async function teachBotFromManagerInput(
+  input: TeachBotInput,
+  actor?: ArbitrationActor
+): Promise<{
+  success: boolean;
+  appliedKind: DetectedLearningPlan['kind'];
+  summary: string;
+}> {
+  const plan = detectLearningPlan(input);
+  const nowIso = new Date().toISOString();
+  const rules = await db.getSmartAuditRules();
+
+  if (plan.kind === 'alias' && plan.botName && plan.erpName) {
+    const normKey = normalizeArabicName(plan.botName) || cleanCustomerForMatch(plan.botName);
+    let resolvedErpId = input.erpCustomerId || null;
+    if (!resolvedErpId) {
+      const erpCache = await loadErpCache().catch(() => null);
+      const erpClean = cleanCustomerForMatch(plan.erpName);
+      const found = (erpCache?.customers || []).find(
+        (c) =>
+          cleanCustomerForMatch(c.name) === erpClean ||
+          normalizeArabicName(c.name) === normalizeArabicName(plan.erpName!)
+      );
+      if (found) resolvedErpId = found.id;
+    }
+    if (normKey) {
+      await db.saveAuditAlias(normKey, {
+        erpId: resolvedErpId,
+        erpName: plan.erpName,
+        rawBotName: plan.botName,
+        createdAt: nowIso,
+      });
+    }
+  } else if (plan.kind === 'distributor' && plan.distributorName && plan.botName) {
+    const settings = await getSettings();
+    const nextGroups = mergeDistributorSubCustomers(
+      settings.distributor_groups || [],
+      plan.distributorName,
+      [plan.botName]
+    );
+    await saveSettings({ distributor_groups: nextGroups });
+  } else if (plan.kind === 'free_keyword' && plan.keyword) {
+    const nextKeywords = Array.from(new Set([...(rules.freeOrderKeywords || []), plan.keyword]));
+    await db.saveSmartAuditRules({ autoExemptFreeOrders: true, freeOrderKeywords: nextKeywords });
+  } else if (plan.kind === 'ignore_counterparty' && plan.counterpartyName) {
+    const nextIgnored = Array.from(new Set([...(rules.ignoredCounterparties || []), plan.counterpartyName]));
+    await db.saveSmartAuditRules({ ignoredCounterparties: nextIgnored });
+  } else if (plan.kind === 'tolerance' && plan.toleranceEgp) {
+    const nextTol = Math.min(500, Math.max(rules.amountToleranceEgp, plan.toleranceEgp));
+    await db.saveSmartAuditRules({ amountToleranceEgp: nextTol });
+  } else if (plan.kind === 'ignore_status_only') {
+    await db.saveSmartAuditRules({ ignoreStatusOnlyMismatch: true });
+  } else if (plan.kind === 'customer_exempt' && plan.botName) {
+    const nextCustom = [
+      ...(rules.customRules || []),
+      {
+        id: `RULE-${Date.now()}`,
+        createdAt: nowIso,
+        ruleType: 'customer_exempt' as const,
+        pattern: plan.botName,
+        note: String(input.note || 'استثناء عميل معتمد من المدير').trim(),
+      },
+    ];
+    await db.saveSmartAuditRules({ customRules: nextCustom });
+  } else if (plan.kind === 'note' && String(input.note || '').trim()) {
+    const noteStr = String(input.note || '').trim();
+    const nextCustom = [
+      ...(rules.customRules || []),
+      {
+        id: `RULE-${Date.now()}`,
+        createdAt: nowIso,
+        ruleType: 'note' as const,
+        pattern: (input.customerName || input.keyword || '').trim(),
+        note: noteStr,
+      },
+    ];
+    await db.saveSmartAuditRules({ customRules: nextCustom });
+  }
+
+  // Optional neutral dismiss of the current auditKey if requested (zero fault on ERP or Bot!)
+  if (input.dismissAfter && input.auditKey) {
+    await db.saveAuditDismissed(
+      input.auditKey,
+      plan.summary || String(input.note || ''),
+      actor?.name || actor?.email || 'Admin'
+    );
+  }
+
+  return {
+    success: true,
+    appliedKind: plan.kind,
+    summary: plan.summary || 'تم تحديث ذاكرة البوت الذكية',
   };
 }

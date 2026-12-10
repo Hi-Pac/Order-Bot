@@ -1,4 +1,4 @@
-import { findMatchingCustomer, loadErpCache } from '../lib/erp-client';
+import { cleanCustomerForMatch, findMatchingCustomer, loadErpCache } from '../lib/erp-client';
 import { getSettings } from '../lib/supabase';
 import { normalizeArabicName, round2, toCairoYMD } from '../parsers/normalize';
 import { extractCashDepositFromText } from '../parsers/order-parser';
@@ -11,6 +11,7 @@ import {
 } from './distributors';
 import {
   ArbitrationDecisionRecord,
+  AuditDismissedEntry,
   AuditResolutionEntry,
   BotOrder,
   BotOutflow,
@@ -25,6 +26,8 @@ import {
 
 const AMOUNT_TOLERANCE = 10;
 
+const DEFAULT_IGNORED_COUNTERPARTIES = ['المصنع', 'محمد ابو العز', 'محمد عادل'];
+
 const DEFAULT_AUDIT_SMART_RULES: SmartAuditRules = {
   amountToleranceEgp: 10,
   autoExemptFreeOrders: true,
@@ -38,10 +41,30 @@ const DEFAULT_AUDIT_SMART_RULES: SmartAuditRules = {
   depositLookbackDays: 10,
   depositLookaheadDays: 2,
   ignoreStatusOnlyMismatch: false,
+  ignoredCounterparties: DEFAULT_IGNORED_COUNTERPARTIES,
   dailyDigestEnabled: true,
   dailyDigestHourCairo: 18,
   customRules: [],
 };
+
+export function isIgnoredInternalCounterparty(
+  rawName: string,
+  rules: Pick<SmartAuditRules, 'ignoredCounterparties' | 'customRules'>
+): boolean {
+  const cleaned = cleanCustomerForMatch(rawName);
+  if (!cleaned) return false;
+  const list = [
+    ...(rules.ignoredCounterparties || DEFAULT_IGNORED_COUNTERPARTIES),
+    ...(rules.customRules || [])
+      .filter((r) => r.ruleType === 'ignore_counterparty' && r.pattern)
+      .map((r) => r.pattern),
+  ];
+  for (const item of list) {
+    const ci = cleanCustomerForMatch(item);
+    if (ci && cleaned === ci) return true;
+  }
+  return false;
+}
 
 export function isFreeSampleOrCatalogOrder(order: BotOrder, rules: SmartAuditRules): string | null {
   if (!rules.autoExemptFreeOrders) return null;
@@ -197,6 +220,7 @@ export interface CrossAuditInput {
   distributorGroups: DistributorGroup[];
   aliases?: Record<string, CustomerAliasEntry>;
   resolutions?: Record<string, AuditResolutionEntry>;
+  dismissed?: Record<string, AuditDismissedEntry>;
   includeCashCollections?: boolean;
   receiptAudits?: BotReceiptAudit[];
   arbitrationLog?: ArbitrationDecisionRecord[];
@@ -210,6 +234,7 @@ export function computeCrossAudit(input: CrossAuditInput) {
   const toPlus1 = addDaysYMD(to, 1);
   const aliases = input.aliases || {};
   const resolutions = input.resolutions || {};
+  const dismissed = input.dismissed || {};
   const includeCash = Boolean(input.includeCashCollections);
   const rules: SmartAuditRules = {
     ...DEFAULT_AUDIT_SMART_RULES,
@@ -218,6 +243,9 @@ export function computeCrossAudit(input: CrossAuditInput) {
       input.smartRules?.freeOrderKeywords && input.smartRules.freeOrderKeywords.length > 0
         ? input.smartRules.freeOrderKeywords
         : DEFAULT_AUDIT_SMART_RULES.freeOrderKeywords,
+    ignoredCounterparties: Array.isArray(input.smartRules?.ignoredCounterparties)
+      ? input.smartRules!.ignoredCounterparties
+      : DEFAULT_AUDIT_SMART_RULES.ignoredCounterparties,
     customRules: input.smartRules?.customRules || [],
   };
   const tol = typeof rules.amountToleranceEgp === 'number' && rules.amountToleranceEgp >= 0 ? rules.amountToleranceEgp : AMOUNT_TOLERANCE;
@@ -377,12 +405,17 @@ export function computeCrossAudit(input: CrossAuditInput) {
 
   const attachResolution = (row: Record<string, unknown>, auditKey: string) => {
     const res = resolutions[auditKey];
+    const dis = dismissed[auditKey];
     return {
       ...row,
       auditKey,
       isResolved: Boolean(res),
       resolvedNote: res?.note || '',
       resolvedAt: res?.resolvedAt || null,
+      isDismissed: Boolean(dis),
+      dismissedNote: dis?.note || '',
+      dismissedAt: dis?.dismissedAt || null,
+      dismissedBy: dis?.dismissedBy || '',
     };
   };
 
@@ -699,13 +732,13 @@ export function computeCrossAudit(input: CrossAuditInput) {
   ordersAuditRows.sort((a, b) => String(b.ymd || '').localeCompare(String(a.ymd || '')));
 
   // ============================================================================
-  // 2. TRANSFERS vs ERP COLLECTIONS (Two-Pass + Same-Day Grouping + Cash Filter + Channel Audit)
+  // 2. TRANSFERS vs ERP COLLECTIONS (Two-Pass + Same-Day Grouping + Symmetric Cash & Internal Filters + Channel Audit)
   // ============================================================================
-  const allBotTransfers = input.transfers
+  const rawBotTransfers = input.transfers
     .filter((t) => {
       if (t.status === 'ملغي') return false;
       const cn = (t.customer_name || '').trim();
-      return Boolean(cn && !cn.includes('أبو العز') && !cn.includes('ابو العز') && !cn.includes('محمد عادل'));
+      return Boolean(cn && !isIgnoredInternalCounterparty(cn, rules));
     })
     .map((t) => ({
       ...t,
@@ -715,7 +748,15 @@ export function computeCrossAudit(input: CrossAuditInput) {
     }))
     .filter((t) => t.ymd >= from && t.ymd <= to);
 
-  const rawErpCollections = (input.erpCache.collections || [])
+  const excludedBotCashTrfs = rawBotTransfers.filter((t) => t.bucket === 'cash');
+  const excludedBotCashCount = excludedBotCashTrfs.length;
+  const excludedBotCashTotal = round2(excludedBotCashTrfs.reduce((s, t) => s + (Number(t.amount) || 0), 0));
+
+  const allBotTransfers = includeCash
+    ? rawBotTransfers
+    : rawBotTransfers.filter((t) => t.bucket !== 'cash');
+
+  const rawErpCollectionsAll = (input.erpCache.collections || [])
     .map((col) => ({
       ...col,
       ymd: toCairoYMD(col.date),
@@ -723,6 +764,20 @@ export function computeCrossAudit(input: CrossAuditInput) {
       bucket: classifyErpCollectionBucket(col.method),
     }))
     .filter((col) => col.ymd >= from && col.ymd <= toPlus1);
+
+  const excludedInternalCols = rawErpCollectionsAll.filter(
+    (col) =>
+      col.ymd <= to &&
+      (isIgnoredInternalCounterparty(col.customer_name || '', rules) ||
+        isIgnoredInternalCounterparty(col.cMeta.name || '', rules))
+  );
+  const excludedInternalCount = excludedInternalCols.length;
+
+  const rawErpCollections = rawErpCollectionsAll.filter(
+    (col) =>
+      !isIgnoredInternalCounterparty(col.customer_name || '', rules) &&
+      !isIgnoredInternalCounterparty(col.cMeta.name || '', rules)
+  );
 
   const excludedCashCols = rawErpCollections.filter((c) => c.bucket === 'cash' && c.ymd <= to);
   const excludedCashCount = excludedCashCols.length;
@@ -1307,7 +1362,10 @@ export function computeCrossAudit(input: CrossAuditInput) {
     arr.reduce<Record<string, number>>((acc, x) => {
       const k = String(x.auditStatus || 'unknown');
       acc[k] = (acc[k] || 0) + 1;
-      if (k !== 'matched' && !x.isResolved) {
+      if (x.isDismissed) {
+        acc.dismissed = (acc.dismissed || 0) + 1;
+      }
+      if (k !== 'matched' && !x.isResolved && !x.isDismissed) {
         acc.unresolvedIssues = (acc.unresolvedIssues || 0) + 1;
       }
       return acc;
@@ -1315,8 +1373,8 @@ export function computeCrossAudit(input: CrossAuditInput) {
 
   const distributorSuggestions = discoverDistributorSuggestions({
     suggestedRows: [
-      ...ordersAuditRows.filter((r) => r.auditStatus === 'suggested_match'),
-      ...transfersAuditRows.filter((r) => r.auditStatus === 'suggested_match'),
+      ...ordersAuditRows.filter((r) => r.auditStatus === 'suggested_match' && !r.isResolved && !r.isDismissed),
+      ...transfersAuditRows.filter((r) => r.auditStatus === 'suggested_match' && !r.isResolved && !r.isDismissed),
     ],
     distributorGroups: input.distributorGroups || [],
     erpCustomers,
@@ -1328,14 +1386,22 @@ export function computeCrossAudit(input: CrossAuditInput) {
     ...countBy(transfersAuditRows),
     excludedCashCount,
     excludedCashTotal,
+    excludedBotCashCount,
+    excludedBotCashTotal,
+    excludedInternalCount,
   } as Record<string, number>;
   const outflowsCounts = countBy(outflowsAuditRows);
   const arbitrationLog = input.arbitrationLog || [];
-  const arbitrationScorecard = computeArbitrationScorecard(arbitrationLog, {
-    orders: ordersCounts,
-    transfers: transfersCounts,
-    outflows: outflowsCounts,
-  });
+  const totalDismissedInRange =
+    (ordersCounts.dismissed || 0) + (transfersCounts.dismissed || 0) + (outflowsCounts.dismissed || 0);
+  const arbitrationScorecard = {
+    ...computeArbitrationScorecard(arbitrationLog, {
+      orders: ordersCounts,
+      transfers: transfersCounts,
+      outflows: outflowsCounts,
+    }),
+    dismissedCount: totalDismissedInRange,
+  };
 
   return {
     range: { from, to },
@@ -1367,8 +1433,10 @@ export function computeCrossAudit(input: CrossAuditInput) {
     outflowsAudit: outflowsAuditRows,
     distributorSuggestions,
     distributorGroups: input.distributorGroups || [],
+    aliases,
     aliasesCount: Object.keys(aliases).length,
     resolutionsCount: Object.keys(resolutions).length,
+    dismissedCount: Object.keys(dismissed).length,
     arbitrationScorecard,
     arbitrationLog: arbitrationLog.slice(0, 100),
     smartRules: rules,
@@ -1376,19 +1444,31 @@ export function computeCrossAudit(input: CrossAuditInput) {
 }
 
 export async function runCrossAudit(fromYMD = '2026-11-01', toYMD = '', includeCashCollections = false) {
-  const [orders, transfers, outflows, erpCache, settings, aliases, resolutions, receiptAudits, arbitrationLog, smartRules] =
-    await Promise.all([
-      db.getOrders(),
-      db.getTransfers(),
-      db.getOutflows(),
-      loadErpCache(),
-      getSettings(),
-      db.getAuditAliases(),
-      db.getAuditResolutions(),
-      db.getReceiptAudits(500).catch(() => []),
-      db.getArbitrationLog().catch(() => []),
-      db.getSmartAuditRules().catch(() => DEFAULT_AUDIT_SMART_RULES),
-    ]);
+  const [
+    orders,
+    transfers,
+    outflows,
+    erpCache,
+    settings,
+    aliases,
+    resolutions,
+    dismissed,
+    receiptAudits,
+    arbitrationLog,
+    smartRules,
+  ] = await Promise.all([
+    db.getOrders(),
+    db.getTransfers(),
+    db.getOutflows(),
+    loadErpCache(),
+    getSettings(),
+    db.getAuditAliases(),
+    db.getAuditResolutions(),
+    db.getAuditDismissed().catch(() => ({})),
+    db.getReceiptAudits(500).catch(() => []),
+    db.getArbitrationLog().catch(() => []),
+    db.getSmartAuditRules().catch(() => DEFAULT_AUDIT_SMART_RULES),
+  ]);
 
   return computeCrossAudit({
     fromYMD,
@@ -1402,6 +1482,7 @@ export async function runCrossAudit(fromYMD = '2026-11-01', toYMD = '', includeC
     distributorGroups: settings.distributor_groups || [],
     aliases,
     resolutions,
+    dismissed,
     includeCashCollections,
     receiptAudits,
     arbitrationLog,
