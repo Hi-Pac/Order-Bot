@@ -127,11 +127,30 @@ function scoreCustomerSimilarity(
   return { pts: bestPts, reason: bestReason };
 }
 
+function isCashCollectionMethod(raw: string): boolean {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return false;
+  if (s === 'cash' || s === 'cash_factory' || s === 'none' || s === 'نقدي' || s === 'كاش') return true;
+  if (s.includes('cash') && !s.includes('vodafone') && !s.includes('wallet')) return true;
+  if (
+    s.includes('نقدي') &&
+    !s.includes('فودافون') &&
+    !s.includes('انستا') &&
+    !s.includes('إنستا') &&
+    !s.includes('بنك') &&
+    !s.includes('تحويل') &&
+    !s.includes('محفظ')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function classifyMethodFamily(raw: string): string {
   const s = String(raw || '').toLowerCase();
-  if (!s) return '';
-  if (s.includes('vodafone') || s.includes('فودافون') || s.includes('كاش') || s.includes('محفظ')) return 'vodafone';
-  if (s.includes('instapay') || s.includes('انستا') || s.includes('إنستا') || s.includes('bank') || s.includes('بنك') || s.includes('تحويل') || s.includes('مصنع') || s.includes('factory')) return 'bank';
+  if (!s || isCashCollectionMethod(s)) return '';
+  if (s.includes('vodafone') || s.includes('فودافون') || s.includes('محفظ')) return 'vodafone';
+  if (s.includes('instapay') || s.includes('انستا') || s.includes('إنستا') || s.includes('bank') || s.includes('بنك') || s.includes('تحويل')) return 'bank';
   if (s.includes('check') || s.includes('شيك')) return 'check';
   return '';
 }
@@ -180,6 +199,11 @@ function scoreCollectionAgainstEnriched(
   aliases?: Record<string, CustomerAliasEntry>,
   options?: { maxDayWindow?: number; maxCandidates?: number }
 ): CollectionReceiptLookupResult {
+  // STRICT RULE: Cash collections (نقدي المكتب / نقدي المصنع / cash / none) NEVER have transfer receipts!
+  if (isCashCollectionMethod(query.method || '')) {
+    return { collectionId: query.id, bestMatch: null, candidates: [] };
+  }
+
   const maxDayWindow = options?.maxDayWindow ?? 4;
   const maxCandidates = options?.maxCandidates ?? 5;
   const queryIso = toIsoDate(query.date);
@@ -209,6 +233,12 @@ function scoreCollectionAgainstEnriched(
       if (d < amtDiff) amtDiff = d;
     }
 
+    // HARD AMOUNT GATE: Unless exact reference number matches, NEVER match a receipt with a different amount!
+    // Prevents e.g. a 20,100 EGP receipt from ever appearing on a 3,170 EGP or 240 EGP collection for the same customer.
+    if (!hasExactRefMatch) {
+      if (queryAmt <= 0 || amtDiff > 10) continue;
+    }
+
     let score = 0;
     const reasons: string[] = [];
 
@@ -218,20 +248,21 @@ function scoreCollectionAgainstEnriched(
     }
 
     if (queryAmt > 0 && amtDiff <= 1) {
-      score += 45;
+      score += 48;
       reasons.push('تطابق تام للمبلغ');
     } else if (queryAmt > 0 && amtDiff <= 10) {
-      score += 34;
+      score += 36;
       reasons.push('تطابق قريب للمبلغ');
-    } else if (queryAmt > 0 && amtDiff <= Math.max(50, queryAmt * 0.02)) {
-      score += 18;
-      reasons.push('مبلغ مقارب');
     }
 
+    const explicitReceiptCustomer =
+      transfer?.customer_name ||
+      String((receipt.text_data as { customer_name?: string; customer?: string })?.customer_name || '') ||
+      String((receipt.text_data as { customer?: string })?.customer || '') ||
+      '';
+
     const candNames = [
-      transfer?.customer_name || '',
-      String((receipt.text_data as { customer_name?: string; customer?: string })?.customer_name || ''),
-      String((receipt.text_data as { customer?: string })?.customer || ''),
+      explicitReceiptCustomer,
       receipt.vision?.senderAccount || '',
       receipt.sender_name || '',
     ];
@@ -239,30 +270,38 @@ function scoreCollectionAgainstEnriched(
     if (nameMatch.pts > 0) {
       score += nameMatch.pts;
       reasons.push(nameMatch.reason);
+    } else if (!hasExactRefMatch && explicitReceiptCustomer && cleanCustomerForMatch(explicitReceiptCustomer).length >= 3) {
+      // Receipt explicitly belongs to a DIFFERENT known customer -> reject unless exact reference matches!
+      continue;
     }
 
     if (dayDelta === 0) {
-      score += 15;
+      score += 17;
       reasons.push('نفس اليوم');
     } else if (dayDelta === 1) {
-      score += 10;
+      score += 11;
       reasons.push('فارق يوم واحد');
     } else if (dayDelta === 2) {
       score += 6;
       reasons.push('فارق يومين');
     } else if (dayDelta <= 4) {
-      score += 3;
+      score += 2;
     }
 
     const receiptMethodFam = classifyMethodFamily(
       `${transfer?.method || ''} ${transfer?.channel || ''} ${receipt.vision?.detectedMethod || ''} ${receipt.vision?.detectedChannel || ''}`
     );
-    if (queryMethodFam && receiptMethodFam && queryMethodFam === receiptMethodFam) {
-      score += 5;
+    if (queryMethodFam && receiptMethodFam) {
+      if (queryMethodFam === receiptMethodFam) {
+        score += 6;
+      } else if (!hasExactRefMatch) {
+        // Different channel family (e.g. vodafone vs bank): small penalty so matching channel always wins
+        score -= 8;
+      }
     }
 
-    // Require minimum evidence (either strong amount+date, strong name+date, or ref match)
-    if (score < 42) continue;
+    // Require strong evidence (>= 55 for candidate, >= 65 for confident auto-match)
+    if (score < 55) continue;
 
     scored.push({
       auditId: receipt.id,
@@ -275,11 +314,7 @@ function scoreCollectionAgainstEnriched(
       referenceNumber: refNum,
       visionAmount: visionAmt,
       transferAmount: transferAmt || textAmt,
-      customerName:
-        transfer?.customer_name ||
-        String((receipt.text_data as { customer_name?: string; customer?: string })?.customer_name || '') ||
-        String((receipt.text_data as { customer?: string })?.customer || '') ||
-        '',
+      customerName: explicitReceiptCustomer,
       senderName: transfer?.sender_name || receipt.sender_name || '',
       channel: transfer?.channel || receipt.vision?.detectedChannel || '',
       method: transfer?.method || receipt.vision?.detectedMethod || '',
@@ -293,8 +328,8 @@ function scoreCollectionAgainstEnriched(
 
   scored.sort((a, b) => b.score - a.score);
   const topCandidates = scored.slice(0, maxCandidates);
-  // Confident auto-match requires score >= 60 (e.g., exact amount + same day + name OR exact reference)
-  const bestMatch = topCandidates.length > 0 && topCandidates[0].score >= 60 ? topCandidates[0] : null;
+  // Confident auto-match requires score >= 65 (e.g. exact amount + same day, or exact amount + customer name)
+  const bestMatch = topCandidates.length > 0 && topCandidates[0].score >= 65 ? topCandidates[0] : null;
 
   return {
     collectionId: query.id,
