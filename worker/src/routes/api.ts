@@ -28,6 +28,11 @@ import {
   getLearnedPricingRules,
 } from '../services/order-pricing';
 import { getMonthlyReconciliation, snapshotMonthlyOpeningFromERP } from '../services/reconciliation';
+import {
+  ErpCollectionLookupQuery,
+  lookupReceiptCandidatesForCollection,
+  matchCollectionsBatchToReceipts,
+} from '../services/receipt-lookup';
 import { applyReceiptAuditAmount, runVisionAuditPipeline } from '../services/vision-audit';
 import { whatsappManager } from '../whatsapp/manager';
 
@@ -36,6 +41,169 @@ interface AuthedRequest extends Request {
 }
 
 export const apiRouter = express.Router();
+
+/**
+ * Verifies the caller's Supabase Auth JWT for READ-ONLY receipt lookup/viewing.
+ * Accepts:
+ *  1) Dedicated Bot Supabase authenticated users
+ *  2) Any active authenticated Elharamain ERP user (so accountants/collectors can view WhatsApp transfer proofs)
+ */
+async function requireErpReadAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  if (!isBotSupabaseConfigured()) {
+    res.status(503).json({ error: 'Bot Supabase project is not configured in .env yet' });
+    return;
+  }
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token) {
+    res.status(401).json({ error: 'غير مصرح — يرجى تسجيل الدخول أولاً' });
+    return;
+  }
+  try {
+    const { data, error } = await getBotSupabase().auth.getUser(token);
+    if (!error && data?.user) {
+      (req as AuthedRequest).authUser = {
+        name: String(data.user.user_metadata?.name || data.user.email || 'Bot Admin'),
+        email: String(data.user.email || ''),
+        role: 'admin',
+        source: 'bot',
+      };
+      next();
+      return;
+    }
+
+    if (isErpConfigured()) {
+      const erpUser = await verifyErpUserToken(token);
+      if (erpUser) {
+        (req as AuthedRequest).authUser = {
+          name: erpUser.name,
+          email: erpUser.email,
+          role: erpUser.role,
+          source: 'erp',
+        };
+        next();
+        return;
+      }
+    }
+
+    res.status(401).json({ error: 'جلسة الدخول غير صالحة أو منتهية' });
+  } catch {
+    res.status(401).json({ error: 'فشل التحقق من جلسة الدخول' });
+  }
+}
+
+// Short 20s in-memory cache for receipt lookup corpus so ERP Collections pagination is instantaneous
+let receiptLookupCorpusCache: {
+  expiresAt: number;
+  receipts: Awaited<ReturnType<typeof db.getReceiptAudits>>;
+  transfers: Awaited<ReturnType<typeof db.getTransfers>>;
+  aliases: Awaited<ReturnType<typeof db.getAuditAliases>>;
+} | null = null;
+
+async function getReceiptLookupCorpus() {
+  if (receiptLookupCorpusCache && receiptLookupCorpusCache.expiresAt > Date.now()) {
+    return receiptLookupCorpusCache;
+  }
+  const [receipts, transfers, aliases] = await Promise.all([
+    db.getReceiptAudits(1500),
+    db.getTransfers(),
+    db.getAuditAliases(),
+  ]);
+  receiptLookupCorpusCache = {
+    expiresAt: Date.now() + 20_000,
+    receipts,
+    transfers,
+    aliases,
+  };
+  return receiptLookupCorpusCache;
+}
+
+// ---------------- READ-ONLY ERP RECEIPT VIEWER ROUTES (Any Active ERP User) ----------------
+apiRouter.post('/receipt-audits/match-batch', requireErpReadAuth, async (req, res) => {
+  try {
+    const rawCols = Array.isArray(req.body?.collections) ? req.body.collections : [];
+    const collections: ErpCollectionLookupQuery[] = rawCols.slice(0, 120).map((c: Record<string, unknown>) => ({
+      id: String(c?.id || ''),
+      date: String(c?.date || ''),
+      amount: Number(c?.amount) || 0,
+      customerName: String(c?.customerName || c?.customer_name || ''),
+      method: String(c?.method || ''),
+      invoiceSerial: String(c?.invoiceSerial || c?.invoice_serial || ''),
+      notes: String(c?.notes || ''),
+    }));
+    const { receipts, transfers, aliases } = await getReceiptLookupCorpus();
+    const matches = matchCollectionsBatchToReceipts(collections, receipts, transfers, aliases);
+    res.json({ success: true, matches, totalReceiptsIndexed: receipts.length });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.post('/receipt-audits/lookup-collection', requireErpReadAuth, async (req, res) => {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const query: ErpCollectionLookupQuery = {
+      id: String(body.id || 'lookup'),
+      date: String(body.date || ''),
+      amount: Number(body.amount) || 0,
+      customerName: String(body.customerName || body.customer_name || ''),
+      method: String(body.method || ''),
+      invoiceSerial: String(body.invoiceSerial || body.invoice_serial || ''),
+      notes: String(body.notes || ''),
+    };
+    const { receipts, transfers, aliases } = await getReceiptLookupCorpus();
+    const result = lookupReceiptCandidatesForCollection(query, receipts, transfers, aliases, {
+      maxDayWindow: 5,
+      maxCandidates: 6,
+    });
+
+    // Attach fresh signed URLs to returned candidates in parallel
+    const enrichedCandidates = await Promise.all(
+      result.candidates.map(async (cand) => ({
+        ...cand,
+        signedUrl: cand.storagePath ? await db.createReceiptSignedUrl(cand.storagePath, 3600) : null,
+      }))
+    );
+    const bestMatch = result.bestMatch
+      ? enrichedCandidates.find((c) => c.auditId === result.bestMatch?.auditId) || enrichedCandidates[0] || null
+      : null;
+
+    res.json({
+      success: true,
+      collectionId: result.collectionId,
+      bestMatch,
+      candidates: enrichedCandidates,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+apiRouter.get('/receipt-audits/:id/signed-url', requireErpReadAuth, async (req, res) => {
+  try {
+    const audit = await db.getReceiptAuditById(String(req.params.id || ''));
+    if (!audit?.storage_path) {
+      res.status(404).json({ error: 'لا يوجد ملف مرفق لهذا السجل' });
+      return;
+    }
+    const url = await db.createReceiptSignedUrl(audit.storage_path, 3600);
+    if (!url) {
+      res.status(500).json({ error: 'تعذر إنشاء رابط مؤقت للملف' });
+      return;
+    }
+    res.json({
+      url,
+      mimeType: audit.mime_type || 'image/jpeg',
+      referenceNumber: audit.reference_number || audit.vision?.referenceNumber || '',
+      vision: audit.vision || {},
+      senderName: audit.sender_name || '',
+      date: audit.date || '',
+      time: audit.time || '',
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
 
 /**
  * Verifies the caller's Supabase Auth JWT on every protected API endpoint.
@@ -1029,23 +1197,5 @@ apiRouter.post('/receipt-audits/:id/apply', async (req, res) => {
     res.json({ success: true, ...result });
   } catch (err) {
     res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
-  }
-});
-
-apiRouter.get('/receipt-audits/:id/signed-url', async (req, res) => {
-  try {
-    const audit = await db.getReceiptAuditById(req.params.id);
-    if (!audit?.storage_path) {
-      res.status(404).json({ error: 'لا يوجد ملف مرفق لهذا السجل' });
-      return;
-    }
-    const url = await db.createReceiptSignedUrl(audit.storage_path, 3600);
-    if (!url) {
-      res.status(500).json({ error: 'تعذر إنشاء رابط مؤقت للملف' });
-      return;
-    }
-    res.json({ url });
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
