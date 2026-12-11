@@ -204,3 +204,53 @@ test('matchCollectionsBatchToReceipts returns batch map only for confident match
   assert.equal(batch['col-2']?.auditId, 'RCP-2');
   assert.equal(batch['col-none'], undefined);
 });
+
+test('strict financial trust: rejects cash methods (incl. نقدي المصنع) and never leaks wrong-amount receipts onto same customer', () => {
+  // Same customer (محمد مناع), 1 day later, DIFFERENT amount (3170 vs 62000) -> MUST return 0 candidates!
+  const wrongAmountRes = lookupReceiptCandidatesForCollection(
+    {
+      id: 'col-wrong-amt',
+      date: '2026-12-09',
+      amount: 3170,
+      customerName: 'محمد مناع',
+      method: 'vodafone',
+    },
+    sampleReceipts,
+    sampleTransfers,
+    sampleAliases
+  );
+  assert.equal(wrongAmountRes.bestMatch, null);
+  assert.equal(wrongAmountRes.candidates.length, 0, 'Must NEVER show 62,000 receipt on a 3,170 collection');
+
+  // Cash at factory (نقدي المصنع / cash_factory) with EXACT same amount & date -> MUST return 0 candidates!
+  const cashFactoryRes = lookupReceiptCandidatesForCollection(
+    {
+      id: 'col-cash-factory',
+      date: '2026-12-08',
+      amount: 62000,
+      customerName: 'محمد مناع',
+      method: 'نقدي المصنع',
+    },
+    sampleReceipts,
+    sampleTransfers,
+    sampleAliases
+  );
+  assert.equal(cashFactoryRes.bestMatch, null);
+  assert.equal(cashFactoryRes.candidates.length, 0, 'Cash (نقدي المصنع) must NEVER match a transfer receipt');
+
+  // Different customer with exact same amount & date -> MUST NOT steal another known customer receipt!
+  const otherCustomerRes = lookupReceiptCandidatesForCollection(
+    {
+      id: 'col-other-cust',
+      date: '2026-12-08',
+      amount: 62000,
+      customerName: 'عميل مختلف تماماً',
+      method: 'bank',
+    },
+    sampleReceipts,
+    sampleTransfers,
+    sampleAliases
+  );
+  assert.equal(otherCustomerRes.bestMatch, null);
+  assert.equal(otherCustomerRes.candidates.length, 0, 'Must NOT show محمد مناع receipt on a different customer');
+});
